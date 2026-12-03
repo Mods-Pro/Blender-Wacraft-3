@@ -1,85 +1,83 @@
-# BlenderMDX - Agent Guidelines
+# BlenderMDX — Agent Guidelines
 
-## Overview
-BlenderMDX is a high-performance Blender addon (**Blender 4.2 - 5.2 LTS**) to import WarCraft 3 models (`.mdx` binary and `.mdl` text), textures (`.blp`), particle systems, and animation sequences, plus a single engine-ready `.glb` exporter (standard glTF 2.0 with `wc3_*` extras).
+## Overview and evidence boundary
 
----
+BlenderMDX imports Warcraft III `.mdx` / `.mdl` models, `.blp` textures, sequences and effect previews into Blender, and exports **one self-contained standard glTF 2.0 `.glb`** per model. The declared minimum is Blender 4.2; v1.11.0 testing covers **Blender 5.2.2 LTS, build `d13f752e3b9c` only**, not a retested 4.2–5.2 matrix. Read [current release notes](docs/releases/v1.11.0.md) and [verification scope](docs/verification/README.md); historical reports do not expand the contract.
 
-## Directory Structure
-- `io_scene_warcraft_3/`: Core Blender addon package.
-  - `__init__.py`: Addon entry point (`bl_info` metadata, registration loop).
-  - `blender_manifest.toml`: Extension manifest required by Blender 4.2+ extensions platform.
-  - `parser.py`: Binary MDX chunk deserializer (`GEOS`, `BONE`, `HELP`, `ATCH`, `EVTS`, `CLID`, `PRE2`, `RIBB`, `TXAN`, `GLBS`, `CAMS`, `LITE`).
-  - `mdl.py`: Text `.mdl` parser producing the same `WarCraft3Model` as `parser.py`; `parser.load_mdx()` picks the format from the file header.
-  - `binary.py`: Low-level binary stream reader (`Reader`) used by both parsers.
-  - `blp.py`: `.blp` image decoder supporting JPEG and DXT1/DXT3/DXT5 compression, using the existing Pillow dependency (optional NumPy acceleration).
-  - `importer.py`: Scene generation (mesh geometry, split normals, materials, bone hierarchy, actions, particles, cameras, lights).
-  - `operators.py`: UI operators (`bpy.types.Operator`), the single `.glb` exporter plus the `postprocess_wc3_glb()` glTF JSON-chunk fixer, sequence playback, and display fixes.
-  - `ui.py`: 3D Viewport sidebar panel (`VIEW_3D` -> `UI` -> **WarCraft 3** tab).
-  - `classes.py`, `constants.py`, `types.py`, `utils.py`, `preferences.py`: Data models, chunk IDs, and helpers.
-- `tools/wc3_glb_viewer/`: Godot 4 viewer scene (`viewer.tscn` + `viewer.gd`) for opening an exported `.glb` and cycling its animations; copy the folder into a Godot project to use. Not part of the addon package.
-- `docs/`: Documentation assets (previews, screenshots).
+## Directory structure
 
----
+- `io_scene_warcraft_3/`: addon package.
+  - `__init__.py`, `blender_manifest.toml`: registration and synchronized version metadata.
+  - `parser.py`, `mdl.py`, `binary.py`: binary/text parsers and low-level reader. Both formats produce the same `WarCraft3Model`; `parser.load_mdx()` detects format from content.
+  - `blp.py`: BLP decoding with the existing Pillow dependency and optional NumPy acceleration.
+  - `importer.py`: scene, materials, actions, bone hierarchy, cameras/lights and exact sequence-duration metadata on new imports.
+  - `operators.py`: UI operators, single GLB export, reversible temporary mesh/material preparation and `postprocess_wc3_glb()`.
+  - **`glb_animation.py`**: required runtime module creating/restoring temporary dense quaternion TRS Actions for standard skeletal export.
+  - **`particles.py`**, **`color_preview.py`**: required runtime modules for PRE2 and opt-in Standard preview.
+  - `ui.py`: `VIEW_3D` → sidebar **WarCraft 3**; other data/helpers are in `classes.py`, `constants.py`, `types.py`, `utils.py`, `preferences.py`.
+- `tests/`: Blender regression scripts and host release-tool checks.
+- `tools/run_tests.py`, `tools/build_release.py`: isolated regression runner and addon-only ZIP builder.
+- `tools/wc3_glb_viewer/`: optional stock Godot viewer utility, not a required export adapter, runtime reconstruction layer, addon ZIP member or engine-validation claim.
+- `docs/`: release notes and verification documentation. Do not publish private game fixtures/screenshots or generated evidence.
 
-## Verification & Build Commands
+## Verification and build commands
 
-### 1. Python Syntax & Compilation Check
-Verify all addon files compile without syntax errors:
+Run from the repository root, with legally available fixture resources:
+
 ```bash
-python -m py_compile io_scene_warcraft_3/*.py
-```
-
-### 2. Headless Blender Addon Registration Test
-Run registration and unregistration cleanly in Blender 5.2 headless mode:
-```bash
-"D:/Program Files/Blender Foundation/Blender 5.2/blender.exe" --background --python-expr "import sys; sys.path.insert(0, '.'); import io_scene_warcraft_3; io_scene_warcraft_3.register(); io_scene_warcraft_3.unregister()"
-```
-
-### 3. Regression Suite and Release Build
-Run repository-root regressions in isolated Blender processes and package only addon source/manifest/license:
-```bash
-python tools/run_tests.py --blender "/path/to/blender" --suite synthetic
-python tools/run_tests.py --blender "/path/to/blender" --suite full --work-dir "/path/to/Work" --resource-dir "/path/to/resources" --require-fixtures
+python tools/run_tests.py --blender "/path/to/blender" --suite synthetic --output "/path/to/fresh-synthetic-output"
+python tools/run_tests.py --blender "/path/to/blender" --suite full --work-dir "/path/to/Work" --resource-dir "/path/to/resources" --require-fixtures --output "/path/to/fresh-full-output"
+python tests/test_release_tools.py
 python tools/build_release.py
 ```
-Output: `dist/io_scene_warcraft_3.zip`, `dist/SHA256SUMS`, `dist/build-manifest.json`. Missing private fixtures are SKIP, not PASS, unless `--require-fixtures` makes them failures. The addon ZIP must include the two runtime modules `particles.py` and `color_preview.py` and exclude generated caches/evidence/credentials.
 
----
+Registration smoke example (adjust the executable path):
 
-## Architectural Boundaries & Key Rules
+```bash
+"D:/Program Files/Blender Foundation/Blender 5.2/blender.exe" --background --factory-startup --disable-autoexec --python-exit-code 1 --python-expr "import sys; sys.path.insert(0, '.'); import io_scene_warcraft_3 as addon; addon.register(); addon.unregister()"
+```
 
-### 1. Dual Version Manifest Synchronization
-Whenever modifying or bumping the version, **always update both files synchronously**:
-1. `io_scene_warcraft_3/__init__.py`: `bl_info['version'] = (x, y, z)`
-2. `io_scene_warcraft_3/blender_manifest.toml`: `version = "x.y.z"`
+Recorded stable-source gates are full **33 PASS/0 SKIP/0 FAIL**, synthetic **21 PASS/0 SKIP/0 FAIL**, including standard GLB **14 tests** and animation **11 tests**; host release tools **6 tests**, **56 Python files compiled** and register/unregister passed. These are scoped source checks, not final ZIP/publication evidence. Missing fixtures are SKIP, never PASS, unless `--require-fixtures` makes them failures.
 
-### 2. Single Engine-Ready GLB Export (`WARCRAFT_3_OT_export_glb`, `warcraft_3.export_glb`)
-- One `.glb` per model, standard glTF 2.0 so any engine can open it without companion code:
-  - Splits multi-layer geosets into multiple glTF primitives within a single mesh.
-  - Preserves exact `layerAlpha`, tint color, and `wc3_blend: "additive"` metadata in glTF `extras` (glTF itself has no additive mode).
-  - Exports particle emitter markers (`W3_Emitter_*`) parented to bones carrying emitter parameters in `extras`.
-  - One glTF animation per WarCraft 3 sequence (`export_animation_mode='ACTIONS'`).
-  - Additive layers (`filter_mode` 3/4) export a luminance-alpha copy of their texture (`_additive_mask_image`, image name `<texture>_addmask`) because glTF cannot express additive blending and WC3 additive textures keep an opaque-black alpha channel that would darken the background in a stock alpha-blend engine. The copies are purged after the export.
-  - `export_animation_mode='ACTIONS'` exports every action in the .blend (other models included), so `postprocess_wc3_glb(keep_animations=...)` strips every animation not tagged `wc3_armature_name == <exported armature>`.
-- There is deliberately **no** second "compatible" tier and **no** Godot/Unity post-import script in this repo; engines read `extras` if they want exact blending.
-- **Material Swap & Restore**:
-  - Export temporarily flattens WC3 custom node graphs into standard glTF-compatible materials.
-  - **Crucial**: The original materials must always be restored in a `try...finally` block. Never leave temporary export materials attached to user scene objects.
-- **Layer Animation Contract**: `create_warcraft3_material` names each alpha multiplier node `LayerAlpha_Mat{material}_L{layer}` and records the real layer→node mapping in `model.alpha_node_map` (runtime attribute, never a material property, so it stays out of glTF `extras`); `animate_material_layers` reads that map — a team-color merge moves layer 1's alpha onto the `_L0` node, so index guessing misses it. `make_action_cyclic`/`_iter_action_fcurves` are the only sanctioned way to walk fcurves (Blender <= 4.3 `action.fcurves` vs 4.4+ layer/channelbag nesting).
-- **Binary Postprocessing**:
-  - `postprocess_wc3_glb()` enforces glTF 2.0 material properties directly into the exported `.glb` binary chunks and guarantees strict 4-byte alignment.
+Build outputs: `dist/io_scene_warcraft_3.zip`, `dist/SHA256SUMS`, `dist/build-manifest.json`. ZIP inventory is package top-level Python files, manifest and copied root LICENSE. **Include `glb_animation.py`, `particles.py` and `color_preview.py`**. Verify integrity, exact source bytes and fresh extracted-ZIP registration. Exclude caches, tests, credentials, private models/screenshots, logs and generated evidence. Do not claim a final checksum/commit before the final build and downloaded-asset comparison.
 
-### 3. Animation Sequences & Action Isolation
-- MDX animations are stored as distinct Blender Actions with prefixed names (`_new_tagged_action`).
-- `purge_orphaned_wc3_actions()` must **only** purge actions tagged with this addon's naming schema; never delete user-created actions.
-- Switching sequences via the sidebar N-panel pushes active tracks cleanly without cross-contaminating NLA tracks.
+## Architectural boundaries
 
-### 4. Geometry & Normal Robustness
-- In Blender 5.x, custom split normals must guard against zero-length vectors and invalid loops to prevent native engine crashes.
-- Support MDX versions 800 (classic), 900 and 1000 (version-gated Reforged layouts). Shader/emissive/fresnel and geoset LOD fields are parsed; TANG/SKIN blocks and unsupported chunks (`CORN`, `BORN`, `FAFX`) are skipped. Full HD skinning/shaders are not implemented. MODL remains 80-byte name + 260-byte animation filename in tested layouts.
-- Text `.mdl` files are imported by `mdl.py`, which must keep producing the *same* `WarCraft3Model` as `parser.py` (no format-specific branches in `importer.py`). Colors: `.mdl` literals are BGR, `.mdx` `GEOA` static color is RGB and only the `KGAC` track is BGR.
+### 1. Version and license metadata
 
-### 5. Dependency & Environment Constraints
-- The addon uses the Python standard library and Blender APIs (`bpy`, `bmesh`, `mathutils`, `bpy_extras`), plus its existing **Pillow** image-decoding dependency and optional NumPy acceleration. **Do not add new third-party pip dependencies or automatic dependency installers** to `io_scene_warcraft_3/`.
-- Adhere to the `ponytail` standard: choose the minimal complete solution, reuse existing helpers, and mark intentional shortcuts with `shortcut:`.
+Synchronize any authorized version change in both `__init__.py` (`bl_info['version']`) and `blender_manifest.toml` (`version`). Do not silently change licensing: root LICENSE is BSD-2-Clause while the existing manifest declares GPL-2.0-or-later. That inconsistency is unchanged, not a relicensing or Extensions-platform approval.
+
+### 2. One standard GLB (`WARCRAFT_3_OT_export_glb`, `warcraft_3.export_glb`)
+
+- Export supported mesh geometry, rig/skin, embedded textures, static materials and owned skeletal clips. No second compatibility tier, required sidecar or consumer-specific engine adapter.
+- WC3 FilterMode **0 → OPAQUE**, **1 → MASK** with cutoff **75/255**, **2 → BLEND**. Modes **3–6 are omitted**, never mapped to fake alpha blending, luminance-alpha textures or additive metadata. Keep supported secondary layers even if the base is unsupported; omit unsupported-only faces/meshes.
+- Flatten only WC3 materials. Unrelated ordinary Blender PBR materials must reach the stock serializer without WC3 coercion. Keep per-layer static UV-set selection, current object tint, culling/two-sided state and standard unlit behavior. MASK/BLEND alpha uses **stored layer default × current object alpha**, then texture alpha, including exact zero; it is not a bake of animated layer nodes. OPAQUE uses standard opaque alpha semantics.
+- Outline shells stay **included by default**. Hidden-effect meshes with `wc3_max_alpha < 0.02` are excluded by default. Exclude PRE2/RIBB preview/effect/emitter markers; do not serialize runtime payloads.
+- `export_extras=False` plus recursive postprocess removal means **no `extras` anywhere in GLB JSON**. Use only standard `KHR_*` extensions (unlit where applicable), never custom WC3 extensions. Source `wc3_*` properties remain internal import/preview data; do not purge them from the user's scene.
+- Material/UV/color/visibility animation, WC3 framebuffer additive/modulate operations, native particle simulation and full native render parity are outside the contract.
+- `postprocess_wc3_glb()` uses an **in-memory material policy**, not serialized WC3 properties, filters/renames owned skeletal clips and writes four-byte-aligned GLB chunks. Its legacy name is not a WC3-payload promise.
+
+### 3. Skeletal export and restoration
+
+- Use `glb_animation.sampled_skeletal_actions()`: temporary quaternion TRS Actions, **four samples/frame** plus authored times and exact endpoints. Collision-safe **0.02-frame thinning** prioritizes boundaries, then authored keys, then the grid; evaluate values at retained times. Float32-effective clip duration must be **above 0.02 frame**. Dense sampling costs time/space and approximates curves between samples.
+- The stock glTF path uses `ACTIONS`, with force sampling, single-armature merging, frame-range cropping and animation-size optimization disabled. Filter to owned skeletal clips; do not serialize foreign, child/shader or `#UNANIMATED` Actions as skeletal clips.
+- Reject bone constraints **including muted ones**, bone drivers and owned multi-slot Actions explicitly. Do not merge arbitrary channelbags or silently fall back to integer-frame sampling.
+- New imports store `glb_sequence_duration_frames`. Old Actions without it use actual `action.frame_range`, not inferred padding removal. Reimport MDX for exact source duration.
+- Never edit source FCurves/handles/modifiers for export. Restore temporary mesh/material/Action state, original selection/active object, Action/slot, NLA, pose and frame using cleanup paths, including preparation failures. Current failure tests exercise preparation, serializer and postprocess paths; do not generalize them into universal non-destructive or atomic-destination guarantees. Failed export can leave an incomplete destination. Advise separate `.blend` backups.
+
+### 4. Import/preview remains separate
+
+- Tagged Actions use `_new_tagged_action` ownership. `purge_orphaned_wc3_actions()` must not delete untagged user Actions; existing cleanup can still remove addon-created missing-owner/zero-user Actions. Do not promise all orphan Actions survive import.
+- Layer alpha nodes use `LayerAlpha_Mat{material}_L{layer}` and runtime `model.alpha_node_map`. Team-color merging can move layer 1 alpha to `_L0`; do not guess indices. Keep `_iter_action_fcurves`/`make_action_cyclic` for legacy versus layered Blender Action traversal, but respect the skeletal export multi-slot rejection.
+- Preview/display and effect approximations are not native WC3 equivalence. Preserve opt-in Standard preview and existing source sRGB textures; do not add RGB-transfer/recolor/bake migrations to solve export concerns.
+
+### 5. Geometry, parsing and dependencies
+
+- Guard custom split normals against zero vectors/invalid loops, especially on Blender 5.x.
+- MDX 800/900/1000 layouts are version-gated; shader/emissive/fresnel and geoset LOD fields are parsed. TANG/SKIN and unsupported `CORN`/`BORN`/`FAFX` chunks are skipped; full Reforged HD skinning/shaders remain incomplete. Tested MODL layout is 80-byte name plus 260-byte animation filename.
+- Keep MDL/MDX importer representation shared. MDL color literals are BGR; MDX GEOA static color is RGB and KGAC tracks are BGR.
+- Use Blender APIs/standard library plus existing Pillow/optional NumPy. **No new third-party pip dependencies or automatic installers** in the addon. Prefer minimal complete changes and existing helpers; identify intentional shortcuts with `shortcut:`.
+
+## Claim discipline
+
+Independent three-model raw-glTF/stock-reimport checks compare selected vertices/poses against addon-imported source, not a fidelity percentage or native WC3 reference. No full Khronos validation (including complete extension validation), downstream-engine matrix or untested Blender-version coverage is established. Keep historical release notes unchanged as historical records; document current limitations explicitly.

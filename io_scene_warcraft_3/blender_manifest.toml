@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "io_scene_warcraft_3"
-version = "1.10.0"
+version = "1.11.0"
 name = "WarCraft 3 .mdx Importer & Game Engine .glb Exporter"
-tagline = "Import *.mdx / *.mdl models and export full multi-layer *.glb for Game Engines"
+tagline = "Import MDX/MDL; export standard GLB with skeletal animation"
 maintainer = "nphucduc203, Torenjk, Pavel_Blend, Nekuromu"
 type = "add-on"
 

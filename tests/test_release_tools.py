@@ -19,7 +19,9 @@ def load(name):
 class ReleaseToolTests(unittest.TestCase):
     def test_full_manifest_and_synthetic_subset(self):
         runner=load('run_tests')
-        self.assertEqual(len(runner.TESTS),31)
+        self.assertEqual(len(runner.TESTS),33)
+        self.assertIn('test_standard_glb.py',runner.selected_tests('synthetic'))
+        self.assertIn('test_standard_animation.py',runner.selected_tests('synthetic'))
         self.assertEqual(len(runner.TESTS),len(set(runner.TESTS)))
         self.assertIn('test_color_preview_legacy_export.py',runner.TESTS)
         self.assertNotIn('test_pipeline.py',runner.selected_tests('synthetic'))

@@ -32,7 +32,7 @@ def json_glb(path):
  doc['_embedded_image_hashes']=image_hashes
  return doc
 def signature(doc):
- return {'embedded_image_hashes':doc['_embedded_image_hashes'], 'meshes':[(len(m['primitives']),[p.get('attributes') for p in m['primitives']]) for m in doc['meshes']], 'materials':[{'alpha':m.get('alphaMode'),'double':m.get('doubleSided'),'extras':{k:v for k,v in m.get('extras',{}).items() if k.startswith('wc3_') and 'name' not in k},'pbr':m.get('pbrMetallicRoughness'),'emissive':m.get('emissiveFactor')} for m in doc['materials']]}
+ return {'embedded_image_hashes':doc['_embedded_image_hashes'], 'meshes':[(len(m['primitives']),[p.get('attributes') for p in m['primitives']]) for m in doc['meshes']], 'materials':[{'alpha':m.get('alphaMode'),'cutoff':m.get('alphaCutoff'),'double':m.get('doubleSided'),'extensions':m.get('extensions',{}),'pbr':m.get('pbrMetallicRoughness'),'emissive':m.get('emissiveFactor')} for m in doc['materials']]}
 class PreviewExportTests(unittest.TestCase):
  def test_multilayer_export_equivalent_with_profile_and_restores_on_failure(self):
   path=WORK/'chibang2.mdx'

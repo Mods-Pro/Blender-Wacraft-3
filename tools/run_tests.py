@@ -26,6 +26,7 @@ TESTS=[
     'test_initial_sequence_isolation.py','test_boneguard_effect_render.py','test_boneguard_textures.py',
     'test_color_preview.py','test_color_preview_operator.py','test_pre2_texture_alpha.py',
     'test_chibang2_render.py','test_color_preview_export.py','test_color_preview_legacy_export.py',
+    'test_standard_glb.py','test_standard_animation.py',
 ]
 FIXTURES={
     'test_mdl_parser.py':['123.mdl'],

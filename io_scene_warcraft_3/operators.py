@@ -16,164 +16,79 @@ JSON_CHUNK_TYPE = 0x4E4F534A  # b'JSON'
 BIN_CHUNK_TYPE = 0x004E4942   # b'BIN\x00'
 
 
-def postprocess_wc3_glb(glb_path, keep_animations=None, use_khr_emissive_strength=True):
-    """
-    Open an exported .glb file, parse its JSON chunk, enforce exact glTF 2.0 material
-    properties (`alphaMode`, `alphaCutoff`, `doubleSided`, `pbrMetallicRoughness`,
-    `emissiveTexture`, `emissiveFactor`, `KHR_materials_emissive_strength`)
-    from each material's `extras`, and write the valid 4-byte-aligned .glb back to disk.
-    """
-    with open(glb_path, 'rb') as f:
-        data = f.read()
+def postprocess_wc3_glb(glb_path, keep_animations=None, use_khr_emissive_strength=True,
+                        material_policy=None, animation_names=None):
+    """Apply transient standard policy and clip filtering; write aligned GLB.
 
+    The historical name/third argument remain compatible. Source extras are
+    never consulted: policy is an in-memory map keyed by exported material name.
+    """
+    with open(glb_path, 'rb') as stream:
+        data = stream.read()
     if len(data) < 20:
         return False
-
-    magic, version, total_len = struct.unpack_from('<3I', data, 0)
-    if magic != GLB_MAGIC or version != 2:
+    magic, version, total_len = struct.unpack_from('<3I', data)
+    if magic != GLB_MAGIC or version != 2 or total_len != len(data):
         return False
-
-    offset = 12
-    chunks = []
-    json_obj = None
-    json_chunk_idx = -1
-
+    chunks, json_obj, json_index, offset = [], None, -1, 12
     while offset + 8 <= len(data):
-        chunk_len, chunk_type = struct.unpack_from('<2I', data, offset)
+        length, kind = struct.unpack_from('<2I', data, offset)
         offset += 8
-        chunk_bytes = data[offset : offset + chunk_len]
-        offset += chunk_len
-        if chunk_type == JSON_CHUNK_TYPE and json_obj is None:
-            json_str = chunk_bytes.decode('utf-8').rstrip(' \t\r\n\x00')
-            json_obj = json.loads(json_str)
-            json_chunk_idx = len(chunks)
-        chunks.append([chunk_type, chunk_bytes])
-
-    if json_obj is None or json_chunk_idx < 0:
+        if length % 4 or offset + length > len(data):
+            return False
+        chunk = data[offset:offset + length]
+        offset += length
+        if kind == JSON_CHUNK_TYPE and json_obj is None:
+            json_obj = json.loads(chunk.decode('utf8').rstrip(' \t\r\n\x00'))
+            json_index = len(chunks)
+        chunks.append([kind, chunk])
+    if json_obj is None or offset != len(data):
         return False
-
     if keep_animations is not None:
-        json_obj['animations'] = [a for a in json_obj.get('animations', [])
-                                  if a.get('name') in keep_animations]
-
-    extensions_used = set(json_obj.get('extensionsUsed', []))
-    materials = json_obj.get('materials', [])
-
-    for mat in materials:
-        extras = mat.get('extras')
-        if not isinstance(extras, dict):
-            continue
-
-        filter_mode = extras.get('wc3_filter_mode', None)
-        if filter_mode is None:
-            continue
-        filter_mode = int(filter_mode)
-        unshaded = bool(extras.get('wc3_unshaded', False))
-        two_sided = bool(extras.get('wc3_two_sided', False))
-        layer_alpha = float(extras.get('wc3_layer_alpha', 1.0))
-        self_illum = float(extras.get('wc3_self_illum', 0.0))
-        tint = extras.get('wc3_tint', [1.0, 1.0, 1.0, 1.0])
-        if not isinstance(tint, (list, tuple)) or len(tint) < 4:
-            tint = [1.0, 1.0, 1.0, layer_alpha]
-
-        mat['doubleSided'] = bool(two_sided)
-
+        keep = set(keep_animations)
+        clips = [a for a in json_obj.get('animations', []) if a.get('name') in keep]
+        if clips:
+            json_obj['animations'] = clips
+        else:
+            json_obj.pop('animations', None)
+    for clip in json_obj.get('animations', []):
+        if clip.get('name') in (animation_names or {}):
+            clip['name'] = animation_names[clip['name']]
+    used = set(json_obj.get('extensionsUsed', []))
+    for mat in json_obj.get('materials', []):
+        policy = (material_policy or {}).get(mat.get('name'))
+        if policy is None:
+            continue  # Ordinary Blender PBR materials are not coerced.
+        mat['alphaMode'] = policy['alphaMode']
+        mat['doubleSided'] = policy['doubleSided']
+        if policy['alphaMode'] == 'MASK':
+            mat['alphaCutoff'] = policy.get('alphaCutoff', 75 / 255)
+        else:
+            mat.pop('alphaCutoff', None)
         pbr = mat.setdefault('pbrMetallicRoughness', {})
-        pbr['metallicFactor'] = 0.0
-        pbr['roughnessFactor'] = 0.85
+        pbr.update(baseColorFactor=list(policy['baseColorFactor']), metallicFactor=0.0, roughnessFactor=0.85)
+        if policy.get('unlit'):
+            mat.setdefault('extensions', {})['KHR_materials_unlit'] = {}
+            used.add('KHR_materials_unlit')
+    if used:
+        json_obj['extensionsUsed'] = sorted(used)
 
-        base_tex_info = pbr.get('baseColorTexture')
-        emis_tex_info = mat.get('emissiveTexture')
-        tex_info = base_tex_info or emis_tex_info
-
-        if tex_info and 'baseColorTexture' not in pbr:
-            pbr['baseColorTexture'] = dict(tex_info)
-
-        if filter_mode == 0:
-            mat['alphaMode'] = 'OPAQUE'
-            mat.pop('alphaCutoff', None)
-            pbr['baseColorFactor'] = [
-                float(tint[0]),
-                float(tint[1]),
-                float(tint[2]),
-                1.0
-            ]
-        elif filter_mode == 1:
-            mat['alphaMode'] = 'MASK'
-            mat['alphaCutoff'] = 0.5
-            pbr['baseColorFactor'] = [
-                float(tint[0]),
-                float(tint[1]),
-                float(tint[2]),
-                1.0
-            ]
-        elif filter_mode == 2:
-            mat['alphaMode'] = 'BLEND'
-            mat.pop('alphaCutoff', None)
-            pbr['baseColorFactor'] = [
-                float(tint[0]),
-                float(tint[1]),
-                float(tint[2]),
-                float(max(min(tint[3], 1.0), 0.05))
-            ]
-        elif filter_mode in (3, 4):
-            mat['alphaMode'] = 'BLEND'
-            mat['doubleSided'] = True
-            mat.pop('alphaCutoff', None)
-            # Additive layer: exact tint and layer alpha ride on baseColorFactor, the texture on emission.
-            pbr['baseColorFactor'] = [
-                float(tint[0]),
-                float(tint[1]),
-                float(tint[2]),
-                float(layer_alpha)
-            ]
-            if tex_info:
-                mat['emissiveTexture'] = dict(tex_info)
-            mat['emissiveFactor'] = [1.0, 1.0, 1.0]
-            if use_khr_emissive_strength:
-                ext = mat.setdefault('extensions', {})
-                ext['KHR_materials_emissive_strength'] = {'emissiveStrength': 1.0}
-                extensions_used.add('KHR_materials_emissive_strength')
-        elif filter_mode in (5, 6):
-            mat['alphaMode'] = 'BLEND'
-            mat['doubleSided'] = True
-            mat.pop('alphaCutoff', None)
-            pbr['baseColorFactor'] = [
-                float(tint[0]),
-                float(tint[1]),
-                float(tint[2]),
-                float(max(min(tint[3], 1.0), 0.05))
-            ]
-
-        if filter_mode not in (3, 4) and tex_info:
-            if unshaded:
-                mat['emissiveTexture'] = dict(tex_info)
-                mat['emissiveFactor'] = [0.5, 0.5, 0.5]
-            elif self_illum > 0.01:
-                s_val = float(max(min(self_illum, 1.0), 0.0))
-                mat['emissiveTexture'] = dict(tex_info)
-                mat['emissiveFactor'] = [s_val, s_val, s_val]
-
-    if extensions_used:
-        json_obj['extensionsUsed'] = sorted(extensions_used)
-
-    new_json_bytes = json.dumps(json_obj, separators=(',', ':')).encode('utf-8')
-    pad_len = (4 - (len(new_json_bytes) % 4)) % 4
-    if pad_len > 0:
-        new_json_bytes += b' ' * pad_len
-
-    chunks[json_chunk_idx][1] = new_json_bytes
-
-    new_total_len = 12 + sum(8 + len(c[1]) for c in chunks)
-    out = bytearray()
-    out += struct.pack('<3I', GLB_MAGIC, 2, new_total_len)
-    for c_type, c_bytes in chunks:
-        out += struct.pack('<2I', len(c_bytes), c_type)
-        out += c_bytes
-
-    with open(glb_path, 'wb') as f:
-        f.write(out)
-
+    def strip_extras(value):
+        if isinstance(value, dict):
+            value.pop('extras', None)
+            for child in value.values():
+                strip_extras(child)
+        elif isinstance(value, list):
+            for child in value:
+                strip_extras(child)
+    strip_extras(json_obj)
+    chunk = json.dumps(json_obj, separators=(',', ':')).encode('utf8')
+    chunks[json_index][1] = chunk + b' ' * (-len(chunk) % 4)
+    out = bytearray(struct.pack('<3I', GLB_MAGIC, 2, 12 + sum(8 + len(c[1]) for c in chunks)))
+    for kind, chunk in chunks:
+        out += struct.pack('<2I', len(chunk), kind) + chunk
+    with open(glb_path, 'wb') as stream:
+        stream.write(out)
     return True
 
 
@@ -424,196 +339,111 @@ class WarCraft3OperatorPushToNLA(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _additive_mask_image(img):
-    """Copy `img` with alpha replaced by its own luminance.
-
-    glTF has no additive mode, and a WarCraft 3 additive layer ignores its alpha channel
-    (it is usually opaque black outside the glow). Without this an engine that only knows
-    alpha blending paints those dark regions over the scene instead of adding light.
-    """
-    name = img.name + '_addmask'
-    derived = bpy.data.images.get(name)
-    if derived is not None:
-        return derived
-    width, height = max(int(img.size[0]), 1), max(int(img.size[1]), 1)
-    derived = bpy.data.images.new(name, width, height, alpha=True)
-    derived.colorspace_settings.name = img.colorspace_settings.name
-    src = img.pixels[:]
-    rgba = list(zip(src[0::4], src[1::4], src[2::4]))
-    derived.pixels[:] = [value for r, g, b in rgba
-                         for value in (r, g, b, min(r * 0.299 + g * 0.587 + b * 0.114, 1.0))]
-    return derived
-
-
-def _flatten_wc3_material(src, obj_color=(1.0, 1.0, 1.0, 1.0)):
-    """
-    Build a Lossless glTF material preserving exact WC3 data in `extras`:
-    - Base Color = texture (tinted if obj_color is not white)
-    - Alpha = texture.Alpha * layer_alpha (NO SQUARING, NO FAKE ALPHA!)
-    - Emission Color = texture.Color with strength 1.0 for additive/unshaded
-    - `extras`: full WC3 parameters (wc3_blend, wc3_filter_mode, wc3_layer_alpha, wc3_tint, wc3_unshaded, wc3_two_sided)
-    """
-    if not src or not src.use_nodes:
+def _wc3_material_mode(src):
+    """Identify imported/legacy WC3 materials, not ordinary custom-property users."""
+    if src is None:
         return None
-    nodes = src.node_tree.nodes
-    img = None
-    for n in nodes:
-        if n.type == 'TEX_IMAGE' and n.image:
-            img = n.image
-            break
-    if img is None:
+    if 'wc3_filter_mode' in src:
+        return int(src['wc3_filter_mode'])
+    if not any(key in src for key in ('wc3_layer_alpha', 'wc3_sec_layers', 'wc3_mat_index', 'wc3_unshaded')):
         return None
+    nodes = src.node_tree.nodes if src.use_nodes and src.node_tree else []
+    if any(n.type == 'ADD_SHADER' for n in nodes) and not any(n.type == 'BSDF_PRINCIPLED' for n in nodes):
+        return 3
+    return 0
 
-    filter_mode = int(src.get('wc3_filter_mode', 0))
-    unshaded = bool(src.get('wc3_unshaded', False))
-    two_sided = bool(src.get('wc3_two_sided', not src.use_backface_culling))
-    is_additive = (filter_mode in (3, 4))
-    # Explicit source metadata is authoritative. An unshaded opaque base plus
-    # an additive overlay also has ADD_SHADER and no Principled preview node.
-    if not is_additive and 'wc3_filter_mode' not in src:
-        has_add = any(n.type == 'ADD_SHADER' for n in nodes)
-        has_bsdf = any(n.type == 'BSDF_PRINCIPLED' for n in nodes)
-        if has_add and not has_bsdf:
-            is_additive = True
-            filter_mode = 3
 
-    flat = bpy.data.materials.new('GLTF_' + src.name)
-    flat.use_nodes = True
-    fn = flat.node_tree.nodes
-    fl = flat.node_tree.links
-    fn.clear()
-
-    out = fn.new('ShaderNodeOutputMaterial')
-    out.location = (400, 0)
-    bsdf = fn.new('ShaderNodeBsdfPrincipled')
-    bsdf.location = (100, 0)
-    if 'Roughness' in bsdf.inputs:
+def _standard_layer_material(image, info, obj_color, name, material_policy=None):
+    """Flatten only modes 0/1/2. Framebuffer add/modulate have no glTF fallback."""
+    mode = int(info.get('filter_mode', 0))
+    if mode not in (0, 1, 2):
+        return None
+    clamp = lambda value: max(0.0, min(1.0, float(value)))
+    tint = [clamp(c) for c in obj_color[:3]]
+    alpha = clamp(float(info.get('alpha', 1.0)) * (float(obj_color[3]) if len(obj_color) > 3 else 1.0))
+    policy = {'alphaMode': ('OPAQUE', 'MASK', 'BLEND')[mode],
+              'baseColorFactor': tint + [1.0 if mode == 0 else alpha],
+              'doubleSided': bool(info.get('two_sided', False)),
+              'unlit': bool(info.get('unshaded', False))}
+    if mode == 1:
+        policy['alphaCutoff'] = 75 / 255
+    flat = bpy.data.materials.new(name)
+    try:
+        flat.use_nodes = True
+        nodes, links = flat.node_tree.nodes, flat.node_tree.links
+        nodes.clear()
+        out = nodes.new('ShaderNodeOutputMaterial')
+        bsdf = nodes.new('ShaderNodeBsdfPrincipled')
         bsdf.inputs['Roughness'].default_value = 0.85
-    if 'Metallic' in bsdf.inputs:
         bsdf.inputs['Metallic'].default_value = 0.0
-    if 'Specular IOR Level' in bsdf.inputs:
-        bsdf.inputs['Specular IOR Level'].default_value = 0.0
-
-    tex = fn.new('ShaderNodeTexImage')
-    tex.image = _additive_mask_image(img) if is_additive else img
-    tex.location = (-350, 0)
-
-    tint_rgb = (float(obj_color[0]), float(obj_color[1]), float(obj_color[2]))
-    obj_a = float(obj_color[3]) if len(obj_color) > 3 else 1.0
-    src_a = float(src.get('wc3_layer_alpha', 1.0))
-    layer_alpha = src_a * obj_a
-
-    is_tinted = abs(tint_rgb[0] - 1.0) + abs(tint_rgb[1] - 1.0) + abs(tint_rgb[2] - 1.0) > 0.01
-
-    if is_tinted:
-        mix = fn.new('ShaderNodeMix')
-        mix.data_type = 'RGBA'
-        mix.blend_type = 'MULTIPLY'
-        mix.inputs[6].default_value = (tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0)
-        fl.new(tex.outputs['Color'], mix.inputs[7])
-        fl.new(mix.outputs[2], bsdf.inputs['Base Color'])
-    else:
-        fl.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
-
-    # Alpha: exact texture alpha * layer alpha (NO SQUARING!)
-    if layer_alpha < 0.999:
-        mul = fn.new('ShaderNodeMath')
-        mul.operation = 'MULTIPLY'
-        mul.location = (-100, -150)
-        mul.inputs[1].default_value = layer_alpha
-        fl.new(tex.outputs['Alpha'], mul.inputs[0])
-        fl.new(mul.outputs['Value'], bsdf.inputs['Alpha'])
-    elif filter_mode == 1:
-        rnd = fn.new('ShaderNodeMath')
-        rnd.operation = 'ROUND'
-        fl.new(tex.outputs['Alpha'], rnd.inputs[0])
-        fl.new(rnd.outputs['Value'], bsdf.inputs['Alpha'])
-    else:
-        fl.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-
-    # Emission for unshaded or additive
-    if is_additive or unshaded:
-        fl.new(tex.outputs['Color'], bsdf.inputs['Emission Color'])
-        bsdf.inputs['Emission Strength'].default_value = 1.0
-
-    fl.new(bsdf.outputs['BSDF'], out.inputs['Surface'])
-
-    flat.use_backface_culling = False if (two_sided or is_additive) else True
-    if is_additive or filter_mode in (2, 5, 6):
-        if hasattr(flat, 'blend_method'): flat.blend_method = 'BLEND'
-        if hasattr(flat, 'surface_render_method'): flat.surface_render_method = 'BLENDED'
-    elif filter_mode == 1:
-        if hasattr(flat, 'blend_method'): flat.blend_method = 'CLIP'
-        if hasattr(flat, 'alpha_threshold'): flat.alpha_threshold = 0.5
-
-    flat['wc3_layer_index'] = 0
-    flat['wc3_filter_mode'] = int(filter_mode)
-    flat['wc3_blend'] = importer.FILTER_MODE_NAMES.get(filter_mode, 'additive' if is_additive else 'blend')
-    flat['wc3_layer_alpha'] = float(layer_alpha)
-    flat['wc3_tint'] = [float(tint_rgb[0]), float(tint_rgb[1]), float(tint_rgb[2]), float(layer_alpha)]
-    flat['wc3_unshaded'] = bool(unshaded or is_additive)
-    flat['wc3_two_sided'] = bool(two_sided or is_additive)
-    return flat
+        if 'Specular IOR Level' in bsdf.inputs:
+            bsdf.inputs['Specular IOR Level'].default_value = 0.0
+        bsdf.inputs['Base Color'].default_value = (*tint, 1.0)
+        # A zero multiplier can cause stock glTF to discard the texture. Policy
+        # supplies its exact zero after serialization; no serialized extras needed.
+        graph_alpha = alpha if alpha > 0 else 1.0
+        bsdf.inputs['Alpha'].default_value = 1.0 if mode == 0 else graph_alpha
+        if image is not None:
+            tex = nodes.new('ShaderNodeTexImage')
+            tex.image = image
+            uv = nodes.new('ShaderNodeUVMap')
+            coord = int(info.get('coord_id', 0))
+            uv.uv_map = 'UVMap' if coord == 0 else f'UVMap.{coord:03d}'
+            links.new(uv.outputs['UV'], tex.inputs['Vector'])
+            if tint != [1.0, 1.0, 1.0]:
+                mix = nodes.new('ShaderNodeMixRGB')
+                mix.blend_type = 'MULTIPLY'
+                mix.inputs[0].default_value = 1.0
+                mix.inputs[1].default_value = (*tint, 1.0)
+                links.new(tex.outputs['Color'], mix.inputs[2])
+                links.new(mix.outputs[0], bsdf.inputs['Base Color'])
+            else:
+                links.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
+            if mode != 0:
+                multiply = nodes.new('ShaderNodeMath')
+                multiply.operation = 'MULTIPLY'
+                multiply.inputs[1].default_value = graph_alpha
+                links.new(tex.outputs['Alpha'], multiply.inputs[0])
+                links.new(multiply.outputs[0], bsdf.inputs['Alpha'])
+        links.new(bsdf.outputs['BSDF'], out.inputs['Surface'])
+        flat.use_backface_culling = not policy['doubleSided']
+        if hasattr(flat, 'blend_method'):
+            flat.blend_method = ('OPAQUE', 'CLIP', 'BLEND')[mode]
+        if mode == 1 and hasattr(flat, 'alpha_threshold'):
+            flat.alpha_threshold = 75 / 255
+        if mode == 2 and hasattr(flat, 'surface_render_method'):
+            flat.surface_render_method = 'BLENDED'
+        if material_policy is not None:
+            material_policy[flat.name] = policy
+        return flat
+    except Exception:
+        bpy.data.materials.remove(flat, do_unlink=True)
+        raise
 
 
-def _flatten_wc3_sec_layer(tex_img, sec_info, obj_color, mat_name="GLTF_Sec"):
-    """Build a glTF material for a secondary material layer (layer > 1) in lossless mode."""
-    flat = bpy.data.materials.new(mat_name)
-    flat.use_nodes = True
-    fn = flat.node_tree.nodes
-    fl = flat.node_tree.links
-    fn.clear()
+def _flatten_wc3_material(src, obj_color=(1.0, 1.0, 1.0, 1.0), material_policy=None):
+    """Return a supported standard base layer, or None (no unsupported fallback)."""
+    mode = _wc3_material_mode(src)
+    if mode not in (0, 1, 2):
+        return None
+    image = None
+    if src.use_nodes and src.node_tree:
+        nodes = src.node_tree.nodes
+        base = nodes.get(f"LayerImage_Mat{int(src.get('wc3_mat_index', 0))}_L0")
+        if base is not None:
+            image = base.image
+        else:
+            image = next((n.image for n in nodes if n.type == 'TEX_IMAGE' and n.image), None)
+    info = {'filter_mode': mode, 'alpha': float(src.get('wc3_layer_alpha', 1.0)),
+            'coord_id': int(src.get('wc3_coord_id', 0)),
+            'two_sided': bool(src.get('wc3_two_sided', not src.use_backface_culling)),
+            'unshaded': bool(src.get('wc3_unshaded', False))}
+    return _standard_layer_material(image, info, obj_color, 'GLTF_' + src.name, material_policy)
 
-    out = fn.new('ShaderNodeOutputMaterial')
-    out.location = (400, 0)
-    bsdf = fn.new('ShaderNodeBsdfPrincipled')
-    bsdf.location = (100, 0)
-    if 'Roughness' in bsdf.inputs: bsdf.inputs['Roughness'].default_value = 0.85
-    if 'Metallic' in bsdf.inputs: bsdf.inputs['Metallic'].default_value = 0.0
-    if 'Specular IOR Level' in bsdf.inputs: bsdf.inputs['Specular IOR Level'].default_value = 0.0
 
-    filter_mode = int(sec_info.get('filter_mode', 3))
-
-    tex = fn.new('ShaderNodeTexImage')
-    tex.image = _additive_mask_image(tex_img) if filter_mode in (3, 4) else tex_img
-    tex.location = (-350, 0)
-
-    fl.new(tex.outputs['Color'], bsdf.inputs['Base Color'])
-
-    sec_alpha = float(sec_info.get('alpha', 1.0))
-    obj_a = float(obj_color[3]) if len(obj_color) > 3 else 1.0
-    effective_alpha = sec_alpha * obj_a
-
-    if effective_alpha < 0.999:
-        mul = fn.new('ShaderNodeMath')
-        mul.operation = 'MULTIPLY'
-        mul.location = (-100, -150)
-        mul.inputs[1].default_value = effective_alpha
-        fl.new(tex.outputs['Alpha'], mul.inputs[0])
-        fl.new(mul.outputs['Value'], bsdf.inputs['Alpha'])
-    else:
-        fl.new(tex.outputs['Alpha'], bsdf.inputs['Alpha'])
-
-    is_additive = filter_mode in (3, 4)
-    is_unshaded = bool(sec_info.get('unshaded', False)) or is_additive
-    if is_additive or is_unshaded:
-        fl.new(tex.outputs['Color'], bsdf.inputs['Emission Color'])
-        bsdf.inputs['Emission Strength'].default_value = 1.0
-
-    fl.new(bsdf.outputs['BSDF'], out.inputs['Surface'])
-
-    flat.use_backface_culling = False
-    if hasattr(flat, 'blend_method'): flat.blend_method = 'BLEND'
-    if hasattr(flat, 'surface_render_method'): flat.surface_render_method = 'BLENDED'
-
-    flat['wc3_layer_index'] = int(sec_info.get('layer_index', 1))
-    flat['wc3_filter_mode'] = filter_mode
-    flat['wc3_blend'] = importer.FILTER_MODE_NAMES.get(filter_mode, 'additive' if is_additive else 'blend')
-    flat['wc3_layer_alpha'] = float(sec_alpha)
-    flat['wc3_tint'] = [float(obj_color[0]), float(obj_color[1]), float(obj_color[2]), float(effective_alpha)]
-    flat['wc3_unshaded'] = bool(is_unshaded)
-    flat['wc3_two_sided'] = bool(sec_info.get('two_sided', True))
-    return flat
+def _flatten_wc3_sec_layer(tex_img, sec_info, obj_color, mat_name="GLTF_Sec", material_policy=None):
+    """Return a supported secondary layer with its corresponding static UV/tint."""
+    return _standard_layer_material(tex_img, sec_info, obj_color, mat_name, material_policy)
 
 
 def _is_blender_obj_halo_cloud(obj):
@@ -674,114 +504,110 @@ def _is_blender_obj_outline_shell(obj):
     return False
 
 
-def _prepare_export_meshes(context, arm, export_set):
+def _restore_export_meshes(state):
+    """Restore sources before removing only this transaction's temporary IDs."""
+    for obj, original, temporary, slots, active_slot in reversed(state['meshes']):
+        obj.data = original
+        for index, (link, material) in enumerate(slots):
+            slot = obj.material_slots[index]
+            slot.link = link
+            if link == 'OBJECT':
+                slot.material = material
+        obj.active_material_index = active_slot
+        bpy.data.meshes.remove(temporary, do_unlink=True)
+    for material in state['materials']:
+        bpy.data.materials.remove(material, do_unlink=True)
+
+
+def _prepare_export_meshes(context, arm, export_set, state, material_policy):
+    """Flatten each slot on reversible copies; duplicate only its own faces.
+
+    Register allocations before fallible work, including preparation. Ordinary
+    Blender slots stay ordinary. Unsupported-only meshes leave export selection.
     """
-    Industry-standard Lossless export preparation:
-    1. Emitters -> Empty markers parented to bones with full particle extras.
-    2. Multi-layer Geosets -> Multi-primitive mesh (1 geoset -> N primitives in glTF!).
-    3. Materials -> Exact WC3 properties (no fake alpha, no squaring, exact layerAlpha in extras).
-    """
-    swaps = []
-    temp_materials = []
-    temp_meshes = []
-    temp_empties = []
-    by_key = {}
-
-    for child in list(arm.children):
-        if child.name.startswith('W3_Inst_'):
+    cache = {}
+    for obj in sorted(export_set, key=lambda item: item.name):
+        if obj.type != 'MESH' or not obj.material_slots:
             continue
-        if child.name.startswith('W3_Emitter_'):
-            empty = bpy.data.objects.new(child.name, None)
-            empty.parent = arm
-            empty.parent_type = child.parent_type
-            empty.parent_bone = child.parent_bone
-            empty.location = child.location
-            empty.rotation_euler = child.rotation_euler
-            empty.scale = child.scale
-            for k, v in child.items():
-                if not k.startswith('_'):
-                    empty[k] = v
-            context.scene.collection.objects.link(empty)
-            export_set.add(empty)
-            temp_empties.append(empty)
-
-    for obj in list(export_set):
-        if obj.type != 'MESH':
+        original = obj.data
+        sources = [slot.material for slot in obj.material_slots]
+        if not any(_wc3_material_mode(src) is not None for src in sources):
             continue
-
-        orig_mesh = obj.data
-        if not orig_mesh or not obj.material_slots:
+        color = tuple(obj.color)
+        materials, layer_slots = [], {}
+        used = {min(p.material_index, len(sources) - 1) for p in original.polygons}
+        for source_index in sorted(used):
+            src = sources[source_index]
+            if _wc3_material_mode(src) is None:
+                layers = [src]
+            else:
+                key = (src.as_pointer(), color)
+                if key not in cache:
+                    layers = []
+                    base = _flatten_wc3_material(src, color, material_policy=material_policy)
+                    if base is not None:
+                        state['materials'].append(base)
+                        layers.append(base)
+                    for index, info in enumerate(src.get('wc3_sec_layers', []), start=1):
+                        image = bpy.data.images.get(info.get('tex_name', ''))
+                        flat = _flatten_wc3_sec_layer(image, info, color,
+                                                     mat_name=f'GLTF_{src.name}_L{index}',
+                                                     material_policy=material_policy)
+                        if flat is not None:
+                            state['materials'].append(flat)
+                            layers.append(flat)
+                    cache[key] = layers
+                layers = cache[key]
+            layer_slots[source_index] = list(range(len(materials), len(materials) + len(layers)))
+            materials.extend(layers)
+        if not materials:
+            export_set.discard(obj)
             continue
-
-        src = obj.material_slots[0].material
-        if not src or not src.use_nodes:
-            continue
-
-        col = tuple(obj.color) if hasattr(obj, 'color') else (1.0, 1.0, 1.0, 1.0)
-        sec_layers = src.get('wc3_sec_layers', [])
-
-        key0 = (src.name, "L0", round(col[0], 3), round(col[1], 3), round(col[2], 3), round(col[3], 3))
-        flat0 = by_key.get(key0)
-        if flat0 is None:
-            flat0 = _flatten_wc3_material(src, col)
-            by_key[key0] = flat0
-            if flat0:
-                temp_materials.append(flat0)
-
-        if not sec_layers:
-            if flat0:
-                slot = obj.material_slots[0]
-                swaps.append((obj, 0, slot.material))
-                slot.material = flat0
-                obj['wc3_blend'] = flat0.get('wc3_blend', 'none')
-                obj['wc3_color'] = [float(c) for c in col]
-        else:
-            copy_mesh = orig_mesh.copy()
-            copy_mesh.materials.clear()
-            copy_mesh.materials.append(flat0 if flat0 else src)
-
-            sec_mats = []
-            for sec_idx, sec_info in enumerate(sec_layers, start=1):
-                sec_tex_name = sec_info.get('tex_name', '')
-                sec_img = bpy.data.images.get(sec_tex_name)
-                if not sec_img:
-                    continue
-                sec_key = (src.name, f"L{sec_idx}", sec_img.name, round(col[0], 3), round(col[1], 3), round(col[2], 3))
-                sec_flat = by_key.get(sec_key)
-                if sec_flat is None:
-                    sec_flat = _flatten_wc3_sec_layer(sec_img, sec_info, col, mat_name=f"GLTF_{src.name}_L{sec_idx}")
-                    by_key[sec_key] = sec_flat
-                    if sec_flat:
-                        temp_materials.append(sec_flat)
-                if sec_flat:
-                    copy_mesh.materials.append(sec_flat)
-                    sec_mats.append((len(copy_mesh.materials) - 1, sec_flat))
-
-            if sec_mats:
-                bm = bmesh.new()
-                bm.from_mesh(copy_mesh)
-                base_geom = bm.faces[:] + bm.verts[:] + bm.edges[:]
-                for slot_idx, _ in sec_mats:
-                    dup = bmesh.ops.duplicate(bm, geom=base_geom)
-                    dup_faces = [e for e in dup['geom'] if isinstance(e, bmesh.types.BMFace)]
-                    for f in dup_faces:
-                        f.material_index = slot_idx
-                bm.to_mesh(copy_mesh)
+        temporary = original.copy()
+        source_indices = [min(p.material_index, len(sources) - 1) for p in original.polygons]
+        slots = [(slot.link, slot.material) for slot in obj.material_slots]
+        state['meshes'].append((obj, original, temporary, slots, obj.active_material_index))
+        temporary.materials.clear()
+        for material in materials:
+            temporary.materials.append(material)
+        # Clearing mesh materials resets polygon indices; recover source slots.
+        for polygon, source_index in zip(temporary.polygons, source_indices):
+            polygon.material_index = source_index
+        if any(len(indices) != 1 for indices in layer_slots.values()):
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(temporary)
+                groups = {index: [face for face in bm.faces
+                                  if min(face.material_index, len(sources) - 1) == index]
+                          for index in used}
+                remove = []
+                for index, faces in groups.items():
+                    indices = layer_slots[index]
+                    if not indices:
+                        remove.extend(faces)
+                        continue
+                    for face in faces:
+                        face.material_index = indices[0]
+                    geometry = set(faces)
+                    geometry.update(edge for face in faces for edge in face.edges)
+                    geometry.update(vert for face in faces for vert in face.verts)
+                    for slot_index in indices[1:]:
+                        duplicate = bmesh.ops.duplicate(bm, geom=list(geometry))
+                        for element in duplicate['geom']:
+                            if isinstance(element, bmesh.types.BMFace):
+                                element.material_index = slot_index
+                if remove:
+                    bmesh.ops.delete(bm, geom=remove, context='FACES')
+                bm.to_mesh(temporary)
+            finally:
                 bm.free()
-
-            obj.data = copy_mesh
-            temp_meshes.append((obj, orig_mesh, copy_mesh))
-            # Legacy migration can preserve an OBJECT override when its shared
-            # DATA slot no longer contains the authoritative source. That
-            # override would mask the flattened base material on this mesh copy.
-            base_slot = obj.material_slots[0] if obj.material_slots else None
-            if base_slot and base_slot.link == 'OBJECT' and flat0:
-                swaps.append((obj, 0, base_slot.material))
-                base_slot.material = flat0
-            obj['wc3_blend'] = flat0.get('wc3_blend', 'none') if flat0 else 'none'
-            obj['wc3_color'] = [float(c) for c in col]
-
-    return swaps, temp_materials, temp_meshes, temp_empties
+        else:
+            for polygon in temporary.polygons:
+                polygon.material_index = layer_slots[min(polygon.material_index, len(sources) - 1)][0]
+        obj.data = temporary
+        # OBJECT overrides would otherwise mask prepared material slots.
+        for slot in obj.material_slots:
+            slot.link = 'DATA'
 
 
 def _export_glb_core(operator, context):
@@ -797,117 +623,104 @@ def _export_glb_core_impl(operator, context):
         operator.report({'ERROR'}, "No Armature found in scene to export")
         return {'CANCELLED'}
 
-    context.view_layer.objects.active = arm
-
-    for obj in context.scene.objects:
-        if obj.type == 'MESH':
-            for mod in obj.modifiers:
-                if mod.type == 'ARMATURE' and mod.object == arm:
-                    if obj.parent != arm:
-                        obj.parent = arm
-                        obj.matrix_parent_inverse = arm.matrix_world.inverted()
-
-    export_set = {arm}
-    for child in list(arm.children):
-        if child.name.startswith('W3_Inst_') or child.name.startswith('W3_Emitter_'):
-            continue
-        if child.type == 'MESH':
-            if getattr(operator, 'skipHiddenSpellMeshes', True) and float(child.get('wc3_max_alpha', 1.0)) < 0.02:
-                continue
-            if getattr(operator, 'skipOutlineShells', False) and _is_blender_obj_outline_shell(child):
-                continue
-            if getattr(operator, 'skipStackedHaloClouds', False) and _is_blender_obj_halo_cloud(child):
-                continue
-            export_set.add(child)
-        elif getattr(operator, 'exportCamerasAndLights', False) and child.type in {'CAMERA', 'LIGHT', 'EMPTY'}:
-            export_set.add(child)
-
-    saved_action = arm.animation_data.action if arm.animation_data else None
-
-    # Remove temporary #UNANIMATED action if present so only real sequences export
-    unanim = bpy.data.actions.get('#UNANIMATED')
-    if unanim:
-        try:
-            bpy.data.actions.remove(unanim)
-        except Exception:
-            pass
-
-    swaps = []
-    temp_materials = []
-    temp_meshes = []
-    temp_empties = []
-
-    swaps, temp_materials, temp_meshes, temp_empties = _prepare_export_meshes(context, arm, export_set)
-
-    bpy.ops.object.select_all(action='DESELECT')
-    for obj in export_set:
-        obj.select_set(True)
-    context.view_layer.objects.active = arm
-
-    # ACTIONS mode exports every action in the .blend, including sequences of other
-    # models in the file, so keep only the ones tagged for the armature being exported.
-    keep_animations = [a.name for a in bpy.data.actions if a.get('wc3_armature_name') == arm.name]
-
+    scene = context.scene
+    selected = list(context.selected_objects)
+    active = context.view_layer.objects.active
+    frame = (scene.frame_current, scene.frame_subframe, scene.frame_start, scene.frame_end)
+    action_states = [(obj, obj.animation_data.action, getattr(obj.animation_data, 'action_slot', None))
+                     for obj in scene.objects if obj.animation_data]
+    state = {'meshes': [], 'materials': []}
+    material_policy = {}
+    result = {'CANCELLED'}
     try:
-        bpy.ops.export_scene.gltf(
-            filepath=operator.filepath,
-            export_format='GLB',
-            use_selection=True,
-            export_animation_mode='ACTIONS' if getattr(operator, 'exportAllActions', True) else 'ACTIVE_ACTIONS',
-            export_anim_slide_to_zero=True,
-            export_optimize_animation_size=False,
-            export_image_format='AUTO',
-            export_materials='EXPORT',
-            export_cameras=bool(getattr(operator, 'exportCamerasAndLights', False)),
-            export_apply=False,
-            export_extras=True,
-        )
-        postprocess_wc3_glb(operator.filepath, keep_animations=keep_animations,
-                            use_khr_emissive_strength=True)
-        operator.report({'INFO'}, f"Successfully exported GLB: {os.path.basename(operator.filepath)}")
+        # Armature-modified meshes need not be reparented, which changes user
+        # scenes/transforms. Include them alongside descendants without mutations.
+        descendants = set(arm.children_recursive)
+        export_set = {arm}
+        for obj in scene.objects:
+            if obj.name.startswith(('W3_Inst_', 'W3_Emitter_', 'W3_Preview_',
+                                    'W3_Ribbon_', 'W3_Event_', 'W3_Collision_')):
+                continue
+            if obj.get('wc3_type') in {'emitter', 'ribbon', 'event', 'collision'}:
+                continue
+            bound = obj.type == 'MESH' and any(mod.type == 'ARMATURE' and mod.object == arm for mod in obj.modifiers)
+            if obj not in descendants and not bound:
+                continue
+            if obj.type == 'MESH':
+                if getattr(operator, 'skipHiddenSpellMeshes', True) and float(obj.get('wc3_max_alpha', 1.0)) < 0.02:
+                    continue
+                if getattr(operator, 'skipOutlineShells', False) and _is_blender_obj_outline_shell(obj):
+                    continue
+                if getattr(operator, 'skipStackedHaloClouds', False) and _is_blender_obj_halo_cloud(obj):
+                    continue
+                export_set.add(obj)
+            elif getattr(operator, 'exportCamerasAndLights', False) and obj.type in {'CAMERA', 'LIGHT'}:
+                export_set.add(obj)
+
+        _prepare_export_meshes(context, arm, export_set, state, material_policy)
+        for obj in context.view_layer.objects:
+            obj.select_set(obj in export_set)
+        context.view_layer.objects.active = arm
+        if getattr(operator, 'exportAnimations', True):
+            from .glb_animation import sampled_skeletal_actions
+            animation_context = sampled_skeletal_actions(arm, export_all=getattr(operator, 'exportAllActions', True),
+                                                         samples_per_frame=4)
+        else:
+            from contextlib import nullcontext
+            animation_context = nullcontext({'keep_animations': [], 'animation_names': {}})
+        with animation_context as prepared:
+            exported = bpy.ops.export_scene.gltf(
+                filepath=operator.filepath,
+                export_format='GLB',
+                use_selection=True,
+                export_animations=bool(getattr(operator, 'exportAnimations', True)),
+                export_animation_mode='ACTIONS',
+                export_anim_slide_to_zero=True,
+                export_force_sampling=False,
+                export_frame_range=False,
+                export_anim_single_armature=False,
+                export_optimize_animation_size=False,
+                export_image_format='AUTO',
+                export_materials='EXPORT',
+                export_cameras=bool(getattr(operator, 'exportCamerasAndLights', False)),
+                export_apply=False,
+                export_extras=False,
+            )
+            if exported != {'FINISHED'}:
+                raise RuntimeError('glTF serialization did not finish')
+            if postprocess_wc3_glb(operator.filepath, keep_animations=prepared['keep_animations'],
+                                   animation_names=prepared['animation_names'], material_policy=material_policy) is False:
+                raise RuntimeError('Invalid GLB produced by glTF serialization')
+        operator.report({'INFO'}, f"Successfully exported standard GLB: {os.path.basename(operator.filepath)}")
         result = {'FINISHED'}
-    except Exception as e:
-        operator.report({'ERROR'}, f"Failed to export GLB: {e}")
+    except Exception as error:
+        operator.report({'ERROR'}, f"Failed to export GLB: {error}")
         import traceback
         traceback.print_exc()
-        result = {'CANCELLED'}
     finally:
-        if arm.animation_data and saved_action:
-            arm.animation_data.action = saved_action
-        for obj, idx, src in swaps:
+        try:
+            _restore_export_meshes(state)
+        finally:
             try:
-                obj.material_slots[idx].material = src
-            except Exception:
-                pass
-        for obj, orig_mesh, copy_mesh in temp_meshes:
-            try:
-                obj.data = orig_mesh
-                bpy.data.meshes.remove(copy_mesh, do_unlink=True)
-            except Exception:
-                pass
-        for tmp_mat in temp_materials:
-            try:
-                bpy.data.materials.remove(tmp_mat, do_unlink=True)
-            except Exception:
-                pass
-        for empty in temp_empties:
-            try:
-                bpy.data.objects.remove(empty, do_unlink=True)
-            except Exception:
-                pass
-        for img in [i for i in bpy.data.images if i.name.endswith('_addmask') and i.users == 0]:
-            try:
-                bpy.data.images.remove(img)
-            except Exception:
-                pass
-
+                for obj, action, slot in action_states:
+                    obj.animation_data.action = action
+                    if hasattr(obj.animation_data, 'action_slot'):
+                        obj.animation_data.action_slot = slot
+                current, subframe, first, last = frame
+                scene.frame_start, scene.frame_end = first, last
+                if (scene.frame_current, scene.frame_subframe) != (current, subframe):
+                    scene.frame_set(current, subframe=subframe)
+            finally:
+                for obj in context.view_layer.objects:
+                    obj.select_set(obj in selected)
+                context.view_layer.objects.active = active
     return result
 
 
 class WARCRAFT_3_OT_export_glb(bpy.types.Operator, io_utils.ExportHelper):
     bl_idname = 'warcraft_3.export_glb'
     bl_label = 'WarCraft 3 (.glb)'
-    bl_description = 'Export one engine-ready glTF 2.0 file: per-layer primitives, PBR emissive glow, every animation sequence and emitter marker nodes for Godot, Unity and Unreal'
+    bl_description = 'Export one self-contained standard glTF 2.0 file with supported materials, geometry, skin and skeletal sequence animations'
     bl_options = {'UNDO'}
 
     filename_ext = '.glb'
@@ -927,7 +740,7 @@ class WARCRAFT_3_OT_export_glb(bpy.types.Operator, io_utils.ExportHelper):
     skipOutlineShells: bpy.props.BoolProperty(
         name='Exclude Inverted-Hull Rim Shells',
         description='Exclude inverted-hull toon outline shell Geosets',
-        default=True
+        default=False
     )
     skipHiddenSpellMeshes: bpy.props.BoolProperty(
         name='Exclude Hidden / Unanimated Effect Meshes',

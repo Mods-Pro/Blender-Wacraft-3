@@ -1138,11 +1138,12 @@ def create_armature_object(model, bpyObjects, boneSize):
     return bpyObject, bone_names
 
 
-def add_sequence_to_armature(sequenceName, armatureObject, actionName=None):
+def add_sequence_to_armature(sequenceName, armatureObject, actionName=None, duration_frames=0.0):
     warcraft3data = armatureObject.data.warcraft_3
     sequence = warcraft3data.sequencesList.add()
     sequence.name = sequenceName
     sequence.action_name = actionName or sequenceName
+    sequence.glb_sequence_duration_frames = duration_frames
 
 
 def _sample_track_value(track, time, start, end):
@@ -1223,7 +1224,7 @@ def create_armature_actions(armatureObject, model, frameTime, bone_names):
     global_sequences = model.global_sequences
     model._animation_armature_name = armatureObject.name
 
-    def new_action(name, sequence_name):
+    def new_action(name, sequence_name, duration_frames=0.0):
         old_act = bpy.data.actions.get(name)
         if old_act and old_act.users == 0:
             try:
@@ -1234,7 +1235,9 @@ def create_armature_actions(armatureObject, model, frameTime, bone_names):
         action.use_fake_user = True
         action['wc3_armature_name'] = armatureObject.name
         action['wc3_sequence_name'] = sequence_name
-        add_sequence_to_armature(sequence_name, armatureObject, action.name)
+        action['wc3_channel'] = 'armature'
+        action['glb_sequence_duration_frames'] = duration_frames
+        add_sequence_to_armature(sequence_name, armatureObject, action.name, duration_frames)
         return action
 
     action = new_action('#UNANIMATED', '#UNANIMATED')
@@ -1258,7 +1261,10 @@ def create_armature_actions(armatureObject, model, frameTime, bone_names):
         intervalEnd = sequence.interval_end
         seq_duration = intervalEnd - intervalStart
         max_frame = round(seq_duration / frameTime) if frameTime > 0 else 0.0
-        action = new_action(sequence.name, sequence.name)
+        # Keep the existing rounded preview curves/range; export crops to the
+        # exact source interval using this internal metadata instead.
+        duration_frames = max(seq_duration / frameTime, 0.0) if frameTime > 0 else 0.0
+        action = new_action(sequence.name, sequence.name, duration_frames)
         action['wc3_sequence_flags'] = int(getattr(sequence, 'flags', 0) or 0)
         for indexNode, node in enumerate(nodes):
             translations = node.node.translations

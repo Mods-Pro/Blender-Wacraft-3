@@ -17,7 +17,7 @@ def export_signature(path):
   view=doc['bufferViews'][image['bufferView']];start=view.get('byteOffset',0);payload=binary[start:start+view['byteLength']]
   assert len(payload)>16 and len(payload)==view['byteLength'];hashes.append(hashlib.sha256(payload).hexdigest())
  return {'images':hashes,'mesh_primitives':[(len(m['primitives']),[p.get('attributes') for p in m['primitives']]) for m in doc['meshes']],
-         'materials':[{'alpha':m.get('alphaMode'),'double':m.get('doubleSided'),'extras':{k:v for k,v in m.get('extras',{}).items() if k.startswith('wc3_') and 'name' not in k},'pbr':m.get('pbrMetallicRoughness'),'emissive':m.get('emissiveFactor')} for m in doc['materials']]}
+         'materials':[{'alpha':m.get('alphaMode'),'cutoff':m.get('alphaCutoff'),'double':m.get('doubleSided'),'extensions':m.get('extensions',{}),'pbr':m.get('pbrMetallicRoughness'),'emissive':m.get('emissiveFactor')} for m in doc['materials']]}
 class LegacyExportTests(unittest.TestCase):
  def test_data_drift_fallback_object_override_exports_source_for_secondary_layers(self):
   mdx=WORK/'chibang2.mdx'

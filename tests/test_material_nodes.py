@@ -198,18 +198,29 @@ def test_global_texture_cycle_excludes_keys_outside_duration():
     assert abs(curve.evaluate(0) - 1 / 3) < 1e-6
 
 
-def test_export_preserves_explicit_base_filter_mode():
+def test_export_preserves_supported_base_filter_mode_without_payload():
     from io_scene_warcraft_3 import operators
     for mode in range(7):
         mat, _ = build([layer(mode, flags=1), layer(3, .2, flags=1)])
-        flat = operators._flatten_wc3_material(mat)
-        assert flat['wc3_filter_mode'] == mode, (mode, flat['wc3_filter_mode'])
-        assert flat['wc3_unshaded']
-        assert flat['wc3_blend'] == importer.FILTER_MODE_NAMES[mode]
-    # Existing scenes without explicit WC3 metadata still need the legacy fallback.
+        policy = {}
+        flat = operators._flatten_wc3_material(mat, material_policy=policy)
+        if mode in (3, 4, 5, 6):
+            assert flat is None, f'unsupported mode {mode} must not become ordinary alpha/PBR'
+            assert not policy
+            continue
+        try:
+            assert not any(key.startswith('wc3_') for key in flat.keys())
+            assert policy[flat.name]['alphaMode'] == ('OPAQUE', 'MASK', 'BLEND')[mode]
+            assert policy[flat.name]['unlit']
+            assert next(n for n in flat.node_tree.nodes if n.type == 'UVMAP').uv_map == 'UVMap'
+            if mode == 1:
+                assert abs(policy[flat.name]['alphaCutoff'] - 75 / 255) < 1e-7
+        finally:
+            bpy.data.materials.remove(flat)
+    # Legacy imported additive scenes must be omitted, never opaque-fallbacked.
     legacy, _ = build([layer(3, flags=1)])
     del legacy['wc3_filter_mode']
-    assert operators._flatten_wc3_material(legacy)['wc3_filter_mode'] == 3
+    assert operators._flatten_wc3_material(legacy) is None
 
 
 def test_export_respects_imported_outline_tag():
@@ -230,7 +241,7 @@ def main():
              test_global_texture_cycle_uses_full_period_with_nonzero_first_key,
              test_global_texture_cycle_step_and_single_key,
              test_global_texture_cycle_excludes_keys_outside_duration,
-             test_export_preserves_explicit_base_filter_mode,
+             test_export_preserves_supported_base_filter_mode_without_payload,
              test_export_respects_imported_outline_tag]
     failures = []
     for test in tests:

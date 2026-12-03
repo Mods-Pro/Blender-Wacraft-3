@@ -65,32 +65,41 @@ FIXTURES = [
 ]
 
 
-def validate_glb_structure(glb_path):
-    """The one engine-facing tier: standard glTF 2.0 with per-layer primitives and wc3_* extras hints."""
+def validate_glb_structure(glb_path, expect_meshes=True, expect_animations=True):
+    """The single engine-facing tier: standard glTF, no payload or adapter."""
     assert os.path.exists(glb_path), f"GLB does not exist: {glb_path}"
-    file_size = os.path.getsize(glb_path)
-    assert file_size > 20, f"GLB file too small: {file_size}"
-    assert file_size % 4 == 0, f"GLB must be 4-byte aligned (got {file_size} bytes, mod 4 = {file_size % 4})"
-
-    with open(glb_path, 'rb') as f:
-        data = f.read()
-
+    with open(glb_path, 'rb') as stream:
+        data = stream.read()
+    assert len(data) > 20 and len(data) % 4 == 0, 'GLB must be nonempty and 4-byte aligned'
     magic, version, total_len = struct.unpack_from('<3I', data, 0)
-    assert magic == 0x46546C67, f"Invalid GLB magic: {hex(magic)}"
-    assert version == 2, f"Expected glTF version 2, got {version}"
-    assert total_len == file_size, f"Header length {total_len} != actual size {file_size}"
-
-    chunk_len, chunk_type = struct.unpack_from('<2I', data, 12)
-    assert chunk_type == 0x4E4F534A, f"First chunk must be JSON (0x4E4F534A), got {hex(chunk_type)}"
-    gltf = json.loads(data[20 : 20 + chunk_len].decode('utf-8'))
-
-    assert gltf.get('meshes'), "GLB has no meshes"
-    assert gltf.get('animations'), "GLB has no animations"
-    assert gltf.get('materials'), "GLB has no materials"
-    for mat in gltf['materials']:
-        if mat.get('extras', {}).get('wc3_filter_mode') in (3, 4):   # Additive / AddAlpha
-            assert mat.get('alphaMode') == 'BLEND', "Additive material must be BLEND in glTF"
-            assert mat.get('doubleSided') is True, "Additive material must be double-sided"
+    assert magic == 0x46546C67 and version == 2 and total_len == len(data), 'invalid GLB header'
+    length, kind = struct.unpack_from('<2I', data, 12)
+    assert kind == 0x4E4F534A and length % 4 == 0, 'first chunk must be aligned JSON'
+    gltf = json.loads(data[20:20 + length].decode('utf8'))
+    assert bool(gltf.get('meshes')) == expect_meshes, 'supported geometry selection changed'
+    if expect_animations:
+        assert gltf.get('animations'), 'GLB has no owned skeletal animations'
+    def check_payload(value):
+        if isinstance(value, dict):
+            assert 'extras' not in value, 'GLB contains custom extras'
+            for child in value.values():
+                check_payload(child)
+        elif isinstance(value, list):
+            for child in value:
+                check_payload(child)
+    check_payload(gltf)
+    for node in gltf.get('nodes', []):
+        assert not node.get('name', '').startswith(('W3_Emitter_', 'W3_Preview_', 'W3_Ribbon_', 'W3_Event_', 'W3_Collision_')), 'unsupported effect marker exported'
+    for material in gltf.get('materials', []):
+        mode = material.get('alphaMode', 'OPAQUE')
+        assert mode in ('OPAQUE', 'MASK', 'BLEND')
+        if mode == 'MASK':
+            assert abs(material['alphaCutoff'] - 75 / 255) < 1e-7, 'authored alpha-key cutoff changed'
+    for image in gltf.get('images', []):
+        assert 'bufferView' in image and 'uri' not in image, 'GLB image must be embedded'
+        assert image.get('mimeType') in ('image/png', 'image/jpeg')
+    for buffer in gltf.get('buffers', []):
+        assert 'uri' not in buffer, 'GLB must not depend on a companion buffer'
     return gltf
 
 
@@ -141,15 +150,20 @@ def run_fixture_test(f_info, tmp_dir):
     res = bpy.ops.warcraft_3.export_glb(filepath=glb_path)
     assert res == {'FINISHED'}, f"Export failed: {res}"
 
-    gltf = validate_glb_structure(glb_path)
-    primitives = sum(len(m.get('primitives', [])) for m in gltf['meshes'])
+    from io_scene_warcraft_3 import operators
+    supported = [o for o in arm.children if o.type == 'MESH' and not o.name.startswith('W3_')
+                 and float(o.get('wc3_max_alpha', 1.0)) >= .02
+                 and any(operators._wc3_material_mode(s.material) in (None, 0, 1, 2)
+                         or any(int(layer.get('filter_mode', 3)) in (0, 1, 2)
+                                for layer in s.material.get('wc3_sec_layers', []))
+                         for s in o.material_slots if s.material)]
+    gltf = validate_glb_structure(glb_path, expect_meshes=bool(supported), expect_animations=bool(sequences))
+    primitives = sum(len(m.get('primitives', [])) for m in gltf.get('meshes', []))
     emitter_nodes = len([n for n in gltf.get('nodes', []) if n.get('extras', {}).get('wc3_type') == 'emitter'])
-    print(f"  [GLB Export OK] {os.path.getsize(glb_path):,} bytes | meshes {len(gltf['meshes'])} / primitives {primitives}"
-          f" | materials {len(gltf['materials'])} | animations {len(gltf['animations'])} | emitter nodes {emitter_nodes}")
-    if f_info.get('expect_multi_layer'):
-        assert primitives > len(gltf['meshes']), "Multi-layer geosets must export as extra primitives"
-    if f_info.get('expect_particles'):
-        assert emitter_nodes > 0, "Expected emitter marker nodes in the exported GLB"
+    print(f"  [GLB Export OK] {os.path.getsize(glb_path):,} bytes | meshes {len(gltf.get('meshes', []))} / primitives {primitives}"
+          f" | materials {len(gltf.get('materials', []))} | animations {len(gltf.get('animations', []))} | emitter nodes {emitter_nodes}")
+    assert emitter_nodes == 0, 'unsupported effects must be omitted from standard GLB'
+    assert all(name.endswith('.glb') for name in os.listdir(tmp_dir)), 'export produced a sidecar'
 
     # Step 3: Round-trip Re-import into Blender
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -165,7 +179,9 @@ def run_fixture_test(f_info, tmp_dir):
 def main():
     # Blender initializes tempfile.tempdir before this test and can retain the host's
     # extended-length path; exporter/image APIs need an ordinary Windows path.
-    test_temp = os.path.join(REPO_DIR, 'tests', 'artifacts', 'pipeline_temp')
+    from pathlib import Path
+    from tools.run_tests import conventional_path
+    test_temp = str(conventional_path(Path(os.environ.get('WC3_TEST_TEMP', tempfile.gettempdir()))))
     os.makedirs(test_temp, exist_ok=True)
     tempfile.tempdir = test_temp
     tmp_dir = tempfile.mkdtemp(prefix='blender_mdx_test_', dir=test_temp)

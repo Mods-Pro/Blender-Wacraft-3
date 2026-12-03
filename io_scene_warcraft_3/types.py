@@ -5,6 +5,8 @@ from . import utils
 class WarCraft3ArmatureSequenceList(bpy.types.PropertyGroup):
     name: bpy.props.StringProperty()
     action_name: bpy.props.StringProperty()
+    # Internal export metadata; the rounded preview timeline remains unchanged.
+    glb_sequence_duration_frames: bpy.props.FloatProperty(default=0.0, options={'HIDDEN'})
 
 
 class WarCraft3ArmatureProperties(bpy.types.PropertyGroup):
