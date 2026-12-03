@@ -1,13 +1,13 @@
 bl_info = {
     'name': 'WarCraft 3 .mdx Importer & Game Engine .glb Exporter',
     'author': 'nphucduc203, Torenjk, Pavel_Blend, Nekuromu',
-    'version': (1, 9, 0),
+    'version': (1, 10, 0),
     'blender': (4, 2, 0),
     'category': 'Import-Export',
     'location': 'File > Import / Export',
     'description': 'Import WarCraft 3 *.mdx / *.mdl models and export full multi-layer *.glb for Godot, Unity, Unreal & Blender 5.2',
-    'wiki_url': 'https://github.com/nphucduc203/BlenderMDX',
-    'tracker_url': 'https://github.com/nphucduc203/BlenderMDX/issues'
+    'wiki_url': 'https://github.com/Mods-Pro/Blender-Wacraft-3',
+    'tracker_url': 'https://github.com/Mods-Pro/Blender-Wacraft-3/issues'
 }
 
 import importlib
@@ -19,6 +19,8 @@ from . import (
     utils,
     types,
     preferences,
+    particles,
+    color_preview,
     importer,
     mdl,
     parser,
@@ -35,6 +37,8 @@ for _mod in (
     utils,
     types,
     preferences,
+    particles,
+    color_preview,
     importer,
     mdl,
     parser,

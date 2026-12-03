@@ -42,7 +42,7 @@ LINE_TYPES = {'DontInterp': 0, 'Linear': 1, 'Hermite': 2, 'Bezier': 3}
 
 LIGHT_TYPES = {'Omnidirectional': 0, 'Directional': 1, 'Ambient': 2}
 
-SHAPE_TYPES = {'Box': 0, 'Cylinder': 1, 'Sphere': 2}
+SHAPE_TYPES = {'Box': 0, 'Plane': 1, 'Sphere': 2, 'Cylinder': 3}
 
 # Keywords that act as a property *value* rather than as a standalone boolean flag.
 VALUE_KEYWORDS = frozenset(FILTER_MODES) | frozenset(PE2_FILTER_MODES) | {'Multiple'}
@@ -564,6 +564,7 @@ def _parse_collision_shape(t, model, name):
         shape.vertices = [tuple(v) if isinstance(v, (list, tuple)) else v for v in vertices]
     shape.bounds_radius = float(_scalar(props.get('BoundsRadius'), 0.0))
     model.nodes.append(shape)
+    model.collision_shapes.append(shape)
 
 
 def _parse_particle_emitter(t, model, name):
@@ -585,7 +586,10 @@ def _parse_particle_emitter_2(t, model, name):
     for attr, key in (('speed', 'Speed'), ('variation', 'Variation'), ('latitude', 'Latitude'),
                       ('gravity', 'Gravity'), ('life_span', 'LifeSpan'), ('width', 'Width'),
                       ('length', 'Length'), ('tail_length', 'TailLength'), ('time_middle', 'Time')):
-        setattr(emitter, attr, float(_scalar(props.get(key), getattr(emitter, attr))))
+        value = props.get(key)
+        if isinstance(value, classes.WarCraft3GeosetTransformation) and hasattr(emitter, attr + '_track'):
+            setattr(emitter, attr + '_track', value)
+        setattr(emitter, attr, float(_scalar(value, getattr(emitter, attr))))
     emission = props.get('EmissionRate')
     if isinstance(emission, classes.WarCraft3GeosetTransformation):
         emitter.emission_rate_track = emission
@@ -617,6 +621,13 @@ def _parse_particle_emitter_2(t, model, name):
     scaling = props.get('ParticleScaling')
     if isinstance(scaling, (list, tuple)) and scaling:
         emitter.segment_scaling = tuple(scaling[:3])
+    for attr, key in (('head_life_uv', 'HeadLifeSpanUVAnim'),
+                      ('head_decay_uv', 'HeadDecayUVAnim'),
+                      ('tail_life_uv', 'TailLifeSpanUVAnim'),
+                      ('tail_decay_uv', 'TailDecayUVAnim')):
+        interval = props.get(key)
+        if isinstance(interval, (list, tuple)) and len(interval) >= 3:
+            setattr(emitter, attr, tuple(int(v) for v in interval[:3]))
     emitter.texture_id = int(_scalar(props.get('TextureID'), -1))
     emitter.squirt = 1 if props.get('Squirt') else 0
     emitter.priority_plane = int(_scalar(props.get('PriorityPlane'), 0))

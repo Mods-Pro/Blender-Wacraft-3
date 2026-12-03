@@ -6,6 +6,7 @@ class WarCraft3Model:
         self.name = None
         self.version = None
         self.meshes = []
+        self.collision_shapes = []
         self.materials = []
         self.textures = []
         self.nodes = []
@@ -58,6 +59,9 @@ class WarCraft3CollisionShape:
     def __init__(self):
         self.type = 'collision_shape'
         self.node = None
+        self.shape_type = 0
+        self.vertices = []
+        self.bounds_radius = 0.0
 
 
 class WarCraft3ParticleEmitter:
@@ -94,12 +98,23 @@ class WarCraft3ParticleEmitter2:
         self.segment_colors = [(1.0, 1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 1.0, 1.0)]
         self.segment_alphas = (255, 255, 255)
         self.segment_scaling = (1.0, 1.0, 1.0)
+        self.head_life_uv = (0, 0, 1)
+        self.head_decay_uv = (0, 0, 1)
+        self.tail_life_uv = (0, 0, 1)
+        self.tail_decay_uv = (0, 0, 1)
         self.texture_id = -1
         self.squirt = 0
         self.priority_plane = 0
         self.replaceable_id = 0
         self.visibility_track = None
         self.emission_rate_track = None
+        self.speed_track = None
+        self.variation_track = None
+        self.latitude_track = None
+        self.gravity_track = None
+        self.width_track = None
+        self.length_track = None
+
 
 
 class WarCraft3RibbonEmitter:

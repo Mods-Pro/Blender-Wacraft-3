@@ -1,7 +1,7 @@
 """
 Warcraft III / Blizzard BLP Texture Decoder for Blender
 Supports:
-- BLP1 JPEG (with 4-channel CMYK/RGBA inversion: R=255-Y, G=255-M, B=255-C, A=255-K; 3-channel RGB: BGR; Grayscale)
+- BLP1 JPEG (literal BGRA planes; disable Pillow CMYK auto-inversion)
 - BLP1 Paletted (256-color palette BGRA->RGBA, alpha_bits=0, 1, 4, 8 with separate bitstream alpha unpacking)
 - BLP2 (DirectX DXT1, DXT3, DXT5, and raw uncompressed BGRA)
 - Fallback loading for other formats (PNG, TGA, DDS, JPG)
@@ -10,7 +10,7 @@ Supports:
 import io
 import os
 import struct
-from PIL import Image, ImageOps
+from PIL import Image
 from PIL.JpegImagePlugin import JpegImageFile
 
 try:
@@ -18,6 +18,93 @@ try:
     HAS_NUMPY = True
 except ImportError:
     HAS_NUMPY = False
+
+
+def jpeg_channel_layout(component_ids):
+    """Classify WC3 four-plane JPEG BLP channel data.
+
+    wc3render's decoder treats the four JPEG planes as literal B,G,R,A,
+    independent of JPEG component IDs; they are not CMYK values. The returned
+    second value records that no inversion is applied.
+    """
+    ids = tuple(int(x) for x in component_ids)
+    if len(ids) == 4:
+        return ('bgra', False)
+    return None
+
+
+def _jpeg_component_ids(jpeg_bytes):
+    """Return SOF component IDs from a JPEG byte stream, if available."""
+    data = bytes(jpeg_bytes)
+    if len(data) < 4 or data[:2] != b'\xff\xd8':
+        return None
+    pos = 2
+    while pos + 3 <= len(data):
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9):
+            continue
+        if pos + 2 > len(data):
+            break
+        length = struct.unpack('>H', data[pos:pos + 2])[0]
+        if length < 2 or pos + length > len(data):
+            break
+        is_sof = (0xC0 <= marker <= 0xC3 or 0xC5 <= marker <= 0xC7 or
+                  0xC9 <= marker <= 0xCB or 0xCD <= marker <= 0xCF)
+        if is_sof and pos + 8 <= len(data):
+            count = data[pos + 7]
+            end = pos + 8 + count * 3
+            if end <= pos + length:
+                return tuple(data[pos + 8:end:3])
+        pos += length
+    return None
+
+
+def _jpeg_without_adobe_transform(jpeg_bytes):
+    """Remove Adobe APP14 interpretation, not the literal four BLP color planes.
+
+    Disabling CMYK;I only disables output inversion. libjpeg still uses APP14
+    transform=2 to convert YCCK, unlike wc3render which decodes raw planes.
+    Keep unrelated metadata and never parse marker-looking entropy after SOS.
+    """
+    data = bytes(jpeg_bytes)
+    if not data.startswith(b'\xff\xd8'):
+        return data
+    output = bytearray(data[:2])
+    pos = 2
+    while pos < len(data):
+        start = pos
+        if data[pos] != 0xFF:
+            return data
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            return data
+        marker = data[pos]
+        pos += 1
+        if marker in (0xDA, 0xD9):
+            output.extend(data[start:])
+            return bytes(output)
+        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+            output.extend(data[start:pos])
+            continue
+        if pos + 2 > len(data):
+            return data
+        length = struct.unpack('>H', data[pos:pos + 2])[0]
+        end = pos + length
+        if length < 2 or end > len(data):
+            return data
+        if not (marker == 0xEE and data[pos + 2:end].startswith(b'Adobe')):
+            output.extend(data[start:end])
+        pos = end
+    return bytes(output)
 
 
 def decode_blp(file_or_path):
@@ -49,24 +136,23 @@ def decode_blp(file_or_path):
             m0_len = lengths[0]
             jpeg_stream = jpeg_header + data[m0_off:m0_off + m0_len]
 
+            component_ids = _jpeg_component_ids(jpeg_stream)
+            if component_ids is not None and len(component_ids) == 4:
+                jpeg_stream = _jpeg_without_adobe_transform(jpeg_stream)
             jpg = JpegImageFile(io.BytesIO(jpeg_stream))
             if jpg.mode == 'CMYK':
-                args = jpg.tile[0].args
-                jpg.tile = [jpg.tile[0]._replace(args=(args[0], "CMYK"))]
-                c, m, y, k = jpg.split()
-                # In Warcraft III BLP1 JPEG:
-                # Channel 0 (C) is 255 - Blue
-                # Channel 1 (M) is 255 - Green
-                # Channel 2 (Y) is 255 - Red
-                # Channel 3 (K) is 255 - Alpha
-                r = ImageOps.invert(y)
-                g = ImageOps.invert(m)
-                b = ImageOps.invert(c)
-                if alpha_bits > 0:
-                    a = ImageOps.invert(k)
-                else:
+                # Disable Pillow Adobe auto-inversion: BLP stores raw BGRA planes.
+                # Pillow releases before the namedtuple Tile change expose ordinary tuples.
+                tile = jpg.tile[0]
+                args = tile.args if hasattr(tile, 'args') else tile[3]
+                raw_args = (args[0].replace(';I', ''), args[1])
+                raw_tile = (tile._replace(args=raw_args) if hasattr(tile, '_replace')
+                            else tile[:3] + (raw_args,))
+                jpg.tile = [raw_tile]
+                b, g, r, a = jpg.split()
+                if alpha_bits <= 0:
                     a = Image.new('L', (width, height), 255)
-                return Image.merge("RGBA", (r, g, b, a))
+                return Image.merge('RGBA', (r, g, b, a))
             elif jpg.mode == 'RGB':
                 # 3 channels in BGR order
                 b, g, r = jpg.split()

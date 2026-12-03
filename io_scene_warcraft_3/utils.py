@@ -71,6 +71,24 @@ def set_animation(self, context):
             bpy.context.scene.frame_end = int(round(setAction.frame_range[1]))
             bpy.context.scene.frame_current = bpy.context.scene.frame_start
 
+    # Shader node trees have their own actions; switch them alongside the bones.
+    for mat in bpy.data.materials:
+        tree = mat.node_tree if mat.use_nodes else None
+        if tree and tree.get('wc3_armature_name') == armatureObject.name:
+            # Preview copies retain the source shader-action identity.
+            source_mat = mat.get('wc3_color_preview_source')
+            action_material_name = source_mat.name if isinstance(source_mat, bpy.types.Material) else mat.name
+            for action in bpy.data.actions:
+                if (action.get('wc3_channel') == 'shader'
+                        and action.get('wc3_armature_name') == armatureObject.name
+                        and action.get('wc3_object_name') == action_material_name
+                        and action.get('wc3_sequence_name') == setAnimationName):
+                    tree.animation_data_create()
+                    tree.animation_data.action = action
+                    if hasattr(tree.animation_data, 'action_slot') and action.slots:
+                        tree.animation_data.action_slot = action.slots[0]
+                    break
+
     # 3. Synchronize child object actions for this sequence without cross-contaminating other models
     for child in armatureObject.children:
         if child.type == 'MESH':

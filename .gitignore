@@ -1,25 +1,35 @@
-# Byte-compiled / optimized / DLL files
+# Bytecode and editors
 __pycache__/
 *.py[cod]
 *$py.class
-
-# Blender temporary files
-*.blend1
-*.blend2
-*.blend@
-
-# Archives
-*.zip
-*.tar.gz
-
-# Vendored third-party reference repos (local reading only)
-.reference/
-
-# IDE and Editor files
 .vscode/
 .idea/
 *.swp
 *.swo
+
+# Blender recovery/temporary files
+*.blend1
+*.blend2
+*.blend@
+
+# Generated builds and test evidence (never source or addon assets)
+/dist/
+/.test-artifacts/
+/tests/artifacts/
+/temp/
+/%SystemDrive%/
+*.zip
+*.tar.gz
+
+# Local agent runtime, investigations and third-party reading checkouts
+/.agentteam/
+/.reference/
+
+# Local credentials — credentials must never enter Git or release ZIPs
+/token.txt
+.env
+.env.*
+!.env.example
 
 # OS files
 .DS_Store

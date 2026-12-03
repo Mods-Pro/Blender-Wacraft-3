@@ -1,7 +1,7 @@
 """Headless smoke test: register the addon and import a model into an empty scene.
 
 Run:  blender --background --python tests/headless_import.py -- "D:/path/to/model.mdx"
-Add --export after the path to also run both GLB exporters and check the output.
+Add --export after the path to also run the single GLB exporter and check its output.
 Exits non-zero when the import raises, so it also works as a parser/material regression check.
 """
 

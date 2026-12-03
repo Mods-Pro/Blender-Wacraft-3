@@ -341,7 +341,8 @@ def test_sample():
 
 def test_truncated_file_does_not_crash():
     """Work/123.mdl is a truncated export (unclosed Geoset, no faces): it must degrade, not throw."""
-    path = r'D:\Program Files\war3edit\Work\123.mdl'
+    work = os.environ.get('WC3_WORK_DIR', os.path.join(os.path.dirname(ROOT), 'Work'))
+    path = os.path.join(work, '123.mdl')
     if not os.path.exists(path):
         print('skip  123.mdl not present')
         return
@@ -355,5 +356,6 @@ def test_truncated_file_does_not_crash():
 
 if __name__ == '__main__':
     test_sample()
-    test_truncated_file_does_not_crash()
+    if os.environ.get('WC3_TEST_SUITE') != 'synthetic':
+        test_truncated_file_does_not_crash()
     print('PASS')

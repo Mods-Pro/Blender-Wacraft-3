@@ -61,6 +61,16 @@ class WARCRAFT3_PT_viewport(bpy.types.Panel):
 
         # Game Engine Export Tools
         layout.separator()
+        active = bool(context.scene.get('wc3_color_preview', False))
+        row = layout.row(align=True)
+        op = row.operator('warcraft_3.color_preview', text=(
+            'Restore Blender Colors' if active else 'WC3 Standard Preview (D)'),
+            icon='COLOR')
+        op.enabled = not active
+        layout.label(text='Scene-wide display; use a dedicated WC3 scene', icon='INFO')
+
+        # Game Engine Export Tools
+        layout.separator()
         box_export = layout.box()
         box_export.label(text='Export Model (.glb):', icon='EXPORT')
         box_export.operator('warcraft_3.export_glb', text='Export GLB for Game Engines', icon='SHADERFX')

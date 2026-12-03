@@ -15,13 +15,55 @@ WC3_EMITTERS_CACHE = {}
 
 FILTER_MODE_NAMES = {
     0: 'none',          # Opaque
-    1: 'transparent',   # Alpha Cutoff (0.75)
+    1: 'transparent',   # Alpha Cutoff (75/255)
     2: 'blend',         # Alpha Blend
     3: 'additive',      # Additive
     4: 'add_alpha',     # AddAlpha
     5: 'modulate',      # Modulate (Multiply)
     6: 'modulate_2x',   # Modulate 2X
 }
+
+# WhiteoutFlakes/wc3render uses the classic WC3 alpha-key reference.
+WC3_ALPHA_KEY_REF = 75.0 / 255.0
+
+
+def filter_mode_semantics(filter_mode):
+    """Return the renderer blend family for an MDX FilterMode value."""
+    return {
+        0: 'opaque', 1: 'alpha_key', 2: 'blend',
+        3: 'add', 4: 'add', 5: 'modulate', 6: 'modulate_2x',
+    }.get(int(filter_mode), 'opaque')
+
+
+def material_mode_settings(filter_mode):
+    """Return the portable WC3 material state used by Blender and GLB export."""
+    family = filter_mode_semantics(filter_mode)
+    equation = {
+        'opaque': 'MIX', 'alpha_key': 'MIX', 'blend': 'MIX',
+        'add': 'ADD', 'modulate': 'MULTIPLY', 'modulate_2x': 'MULTIPLY_2X',
+    }[family]
+    return {
+        'family': family,
+        'equation': equation,
+        'alpha_threshold': WC3_ALPHA_KEY_REF if family == 'alpha_key' else None,
+        'depth_write': family in ('opaque', 'alpha_key'),
+    }
+
+
+def alpha_key_visible(alpha):
+    """Return whether a sampled alpha survives WC3's alpha-key discard."""
+    return float(alpha) >= WC3_ALPHA_KEY_REF
+
+
+def transform_texture_uv(uv, translation=(0.0, 0.0), rotation=0.0,
+                         scale=(1.0, 1.0)):
+    """Apply a TXAN transform around (0.5, 0.5), matching wc3render."""
+    u, v = float(uv[0]) - 0.5, float(uv[1]) - 0.5
+    sx, sy = float(scale[0]) or 1.0, float(scale[1]) or 1.0
+    c, sn = math.cos(float(rotation)), math.sin(float(rotation))
+    x = u * sx * c - v * sy * sn + 0.5 + float(translation[0])
+    y = u * sx * sn + v * sy * c + 0.5 + float(translation[1])
+    return (x, y)
 
 
 def get_preferences():
@@ -187,7 +229,7 @@ def load_or_convert_texture(found_path, tex_name):
             cache_dir = get_blp_cache_dir()
             mtime = int(os.path.getmtime(found_path))
             size = os.path.getsize(found_path)
-            cache_file = os.path.join(cache_dir, f"{tex_name}_{mtime}_{size}.png")
+            cache_file = os.path.join(cache_dir, f"{tex_name}_bgra3_{mtime}_{size}.png")
             if not os.path.exists(cache_file) or os.path.getsize(cache_file) == 0:
                 blp.blp_to_png(found_path, cache_file)
 
@@ -428,56 +470,84 @@ def make_action_cyclic(action):
 
 
 def animate_texture_animations(model, bpyMaterials, frameTime):
+    # Sequenced UV and KMTA channels must share one node-tree action.
+    if model.sequences:
+        return
     if not getattr(model, 'texture_animations', None):
         return
-    for mat_idx, bpyMat in enumerate(bpyMaterials):
+    for bpyMat in bpyMaterials:
         if not bpyMat or not bpyMat.node_tree:
             continue
-        for node in bpyMat.node_tree.nodes:
-            if node.type == 'MAPPING' and node.name.startswith('Mapping_Mat'):
-                try:
-                    parts = node.name.split('_')
-                    m_id = int(parts[1].replace('Mat', ''))
-                    l_id = int(parts[2].replace('L', ''))
-                    if m_id >= len(model.materials):
+        tree = bpyMat.node_tree
+        for node in tree.nodes:
+            if node.type != 'MAPPING' or not node.name.startswith('Mapping_Mat'):
+                continue
+            parts = node.name.split('_')
+            m_id, l_id = int(parts[1][3:]), int(parts[2][1:])
+            layer = model.materials[m_id].layers[l_id]
+            ta_id = layer.texture_animation_id
+            if ta_id is None or not 0 <= ta_id < len(model.texture_animations):
+                continue
+            animation = model.texture_animations[ta_id]
+            channels = (
+                (animation.translations, 'Location', lambda v: (v[0], -v[1], 0.0)),
+                (animation.scalings, 'Scale', lambda v: (v[0] or 1.0, v[1] or 1.0, 1.0)),
+                # MDX UVs have been reflected in V by both parsers. F R F
+                # maps quaternion (w,x,y,z) to (w,-x,y,-z), not just -angle.
+                (animation.rotations, 'Rotation', lambda v: mathutils.Quaternion(
+                    (v[0], -v[1], v[2], -v[3])).normalized().to_euler()),
+            )
+            for track, socket_name, convert in channels:
+                if not track or not track.times:
+                    continue
+                gsid = getattr(track, 'global_sequence_id', None)
+                globals_ = getattr(model, 'global_sequences', [])
+                duration = (globals_[gsid] if gsid is not None and
+                            0 <= gsid < len(globals_) and globals_[gsid] > 0 else None)
+                samples = [(time_ms, value) for time_ms, value in zip(track.times, track.values)
+                           if duration is None or 0 <= time_ms <= duration]
+                if not samples:
+                    continue
+                socket = node.inputs[socket_name]
+                for time_ms, value in samples:
+                    socket.default_value = convert(value)
+                    socket.keyframe_insert('default_value', frame=round(time_ms / frameTime, 2))
+                action = tree.animation_data.action
+                path = socket.path_from_id('default_value')
+                interpolation = constants.INTERPOLATION_TYPE_NAMES.get(track.interpolation_type, 'LINEAR')
+                for curve in _iter_action_fcurves(action):
+                    if curve.data_path != path:
                         continue
-                    mat_def = model.materials[m_id]
-                    if l_id >= len(mat_def.layers):
-                        continue
-                    layer_def = mat_def.layers[l_id]
-                    if layer_def.texture_animation_id is None:
-                        continue
-                    ta_id = layer_def.texture_animation_id
-                    if ta_id >= len(model.texture_animations):
-                        continue
-                    ta = model.texture_animations[ta_id]
-                    if ta.translations and ta.translations.tracks_count > 0:
-                        for k in range(ta.translations.tracks_count):
-                            time_ms = ta.translations.times[k]
-                            val = ta.translations.values[k]
-                            frame = round(time_ms / frameTime, 2)
-                            node.inputs['Location'].default_value = (val[0], -val[1], val[2])
-                            node.inputs['Location'].keyframe_insert('default_value', index=0, frame=frame)
-                            node.inputs['Location'].keyframe_insert('default_value', index=1, frame=frame)
-                    if ta.scalings and ta.scalings.tracks_count > 0:
-                        # Mapping does scale then rotate about the midpoint, which is WC3's TXAN order.
-                        for k in range(ta.scalings.tracks_count):
-                            frame = round(ta.scalings.times[k] / frameTime, 2)
-                            scale = ta.scalings.values[k]
-                            node.inputs['Scale'].default_value = (scale[0], scale[1], 1.0)
-                            node.inputs['Scale'].keyframe_insert('default_value', index=0, frame=frame)
-                            node.inputs['Scale'].keyframe_insert('default_value', index=1, frame=frame)
-                    if bpyMat.node_tree.animation_data:
-                        make_action_cyclic(bpyMat.node_tree.animation_data.action)
-                except Exception as e:
-                    print(f"[WarCraft 3] Error animating texture: {e}")
+                    for key in curve.keyframe_points:
+                        key.interpolation = interpolation
+                    # Non-global tracks must not repeat across unrelated sequences.
+                    if duration is not None:
+                        # CYCLES repeats between its outer keys, not the GLBS duration.
+                        # Godot brackets missing boundaries across last -> first key.
+                        # shortcut: curved/quaternion channels retain the existing
+                        # Euler/Bezier preview approximation (not MDX tangent fidelity).
+                        period = round(duration / frameTime, 2)
+                        first_time, first_value = samples[0]
+                        last_time, last_value = samples[-1]
+                        first_value = convert(first_value)[curve.array_index]
+                        last_value = convert(last_value)[curve.array_index]
+                        wrap_span = duration + first_time - last_time
+                        factor = ((duration - last_time) / wrap_span
+                                  if wrap_span > 0 and track.interpolation_type != 0 else 0.0)
+                        boundary = last_value + (first_value - last_value) * factor
+                        for frame in (0.0, period):
+                            if not any(abs(key.co.x - frame) < 1e-4 for key in curve.keyframe_points):
+                                key = curve.keyframe_points.insert(frame, boundary)
+                                key.interpolation = interpolation
+                        curve.update()
+                        modifier = curve.modifiers.new('CYCLES')
+                        modifier.mode_before = modifier.mode_after = 'REPEAT'
 
 
 def _record_alpha_node(model, material_index, layer_index, node_name):
     """Map (material, layer) to its alpha multiplier node on the parsed model.
 
-    A team-color merge moves layer 1's alpha onto the node named _L0, so
-    animate_material_layers must not guess the node from the layer index.
+    Each source layer owns its multiplier; track values replace static alpha.
     Runtime attribute only: as a material property it would ride into glTF extras.
     """
     if model is None:
@@ -487,47 +557,98 @@ def _record_alpha_node(model, material_index, layer_index, node_name):
     model.alpha_node_map.setdefault(material_index, {})[layer_index] = node_name
 
 
-def animate_material_layers(model, bpyMaterials, frameTime):
-    """Bake KMTA layer alpha tracks. A KMTA key replaces the static layer alpha, it never multiplies it.
+def animate_material_layers(model, bpyMaterials, frameTime, armatureObject=None):
+    """Build one shader action per clip, including UVs and replacing KMTA alpha.
 
-    KMTF (flipbook texture index) is not baked: Blender 5.2 refuses to keyframe an image
-    node's 'image' property, so such layers keep the texture of their first key.
+    Global channels keep their own full period rather than being clipped to a
+    short action. Native clip playback still resets scene time on a clip loop;
+    this is an editable preview, not an independent wall-clock simulation.
+    KMTF image-index tracks remain unsupported.
     """
-    for mat_idx, bpyMat in enumerate(bpyMaterials):
-        if not bpyMat or not bpyMat.node_tree or mat_idx >= len(model.materials):
+    if frameTime <= 0:
+        return
+    arm_name = armatureObject.name if armatureObject else getattr(model, '_animation_armature_name', '')
+    for mat_idx, mat in enumerate(bpyMaterials):
+        if not mat or not mat.node_tree or mat_idx >= len(model.materials):
             continue
-        node_tree = bpyMat.node_tree
-        alpha_nodes = getattr(model, 'alpha_node_map', {}).get(mat_idx, {})
-        animated = set()
+        tree = mat.node_tree
+        channels = []
+        seen = set()
         for layer_idx, layer in enumerate(model.materials[mat_idx].layers):
-            track = layer.material_alpha
-            if not (track and track.times):
+            node_name = getattr(model, 'alpha_node_map', {}).get(mat_idx, {}).get(layer_idx)
+            node = tree.nodes.get(node_name) if node_name else None
+            if node and layer.material_alpha and layer.material_alpha.times and node_name not in seen:
+                seen.add(node_name)
+                channels.append((node.inputs[1], layer.material_alpha, (float(layer.alpha),), lambda v: (float(v),)))
+            # For documents without clips, the legacy UV helper already owns UVs.
+            if not model.sequences:
                 continue
-            nodeName = alpha_nodes.get(layer_idx)
-            alpha_node = node_tree.nodes.get(nodeName) if nodeName else None
-            if not alpha_node or alpha_node.name in animated:
-                # shortcut: a team-color merge shares one alpha multiplier for two layers; first track wins.
+            mapping = tree.nodes.get('Mapping_Mat%d_L%d' % (mat_idx, layer_idx))
+            ta_id = layer.texture_animation_id
+            if mapping is None or ta_id is None or not 0 <= ta_id < len(model.texture_animations):
                 continue
-            animated.add(alpha_node.name)
-            socket = alpha_node.inputs[1]
-            for key_index, time_ms in enumerate(track.times):
-                socket.default_value = float(track.values[key_index])
-                socket.keyframe_insert('default_value', frame=round(time_ms / frameTime, 2))
-            interpolation = constants.INTERPOLATION_TYPE_NAMES.get(track.interpolation_type, 'LINEAR')
-            action = node_tree.animation_data.action if node_tree.animation_data else None
-            if not action:
-                continue
-            dataPath = 'nodes["{0}"].inputs[1].default_value'.format(alpha_node.name)
-            for fc in _iter_action_fcurves(action):
-                if fc.data_path == dataPath:
-                    for point in fc.keyframe_points:
-                        point.interpolation = interpolation
+            animation = model.texture_animations[ta_id]
+            for track, socket_name, convert in (
+                (animation.translations, 'Location', lambda v: (v[0], -v[1], 0.0)),
+                (animation.scalings, 'Scale', lambda v: (v[0] or 1.0, v[1] or 1.0, 1.0)),
+                (animation.rotations, 'Rotation', lambda v: mathutils.Quaternion(
+                    (v[0], -v[1], v[2], -v[3])).normalized().to_euler()),
+            ):
+                if track and track.times:
+                    socket = mapping.inputs[socket_name]
+                    channels.append((socket, track, tuple(socket.default_value), convert))
+        if not channels:
+            continue
+        tree.animation_data_create()
+        tree['wc3_armature_name'] = arm_name
+        for sequence in model.sequences or [None]:
+            name = sequence.name if sequence else '#UNANIMATED'
+            # Keep an unsequenced UV action if one exists; otherwise create a
+            # tagged action whose ownership is unambiguous across model imports.
+            action = (tree.animation_data.action if sequence is None else None)
+            if action is None:
+                action = _new_tagged_action(name + ' ' + mat.name + ' (shader)', name,
+                                            arm_name, mat.name, 'shader')
+            tree.animation_data.action = action
+            for socket, track, default, convert in channels:
+                gsid = track.global_sequence_id
+                global_ = isinstance(gsid, int) and 0 <= gsid < len(model.global_sequences) and model.global_sequences[gsid] > 0
+                if global_:
+                    start, end = 0, model.global_sequences[gsid]
+                elif sequence:
+                    start, end = sequence.interval_start, sequence.interval_end
+                else:
+                    start, end = min(track.times), max(track.times)
+                keys = list(_iter_track_keyframes(track, start, end, frameTime, model.global_sequences))
+                converted = [(f, tuple(convert(v))) for f, v in keys]
+                if not converted:
+                    converted = [(0., default)]
+                path = socket.path_from_id('default_value')
+                for axis in range(len(default)):
+                    curve = create_fcurve(action, tree, path, index=axis)
+                    for frame, value in converted:
+                        key = curve.keyframe_points.insert(float(frame), value[axis])
+                        # Cubic/tangent fidelity remains a documented preview limit.
+                        key.interpolation = 'CONSTANT' if not track.interpolation_type else 'LINEAR'
+                    if global_:
+                        cycle = curve.modifiers.new('CYCLES')
+                        cycle.mode_before = cycle.mode_after = 'REPEAT'
+            if sequence and not (int(sequence.flags or 0) & 1):
+                # Repeat only local curves over the complete selected clip.
+                end_frame = (sequence.interval_end-sequence.interval_start)/frameTime
+                for curve in _iter_action_fcurves(action):
+                    if not curve.modifiers:
+                        for frame in (0., end_frame):
+                            value = curve.evaluate(frame)
+                            curve.keyframe_points.insert(frame, value)
+                        curve.modifiers.new('CYCLES')
 
 
 def purge_orphaned_wc3_actions():
     """Purge orphaned actions created by this addon."""
     existing_armatures = {obj.name for obj in bpy.data.objects if obj.type == 'ARMATURE'}
-    existing_meshes = {obj.name for obj in bpy.data.objects if obj.type == 'MESH'}
+    existing_objects = {obj.name for obj in bpy.data.objects}
+    existing_materials = {mat.name for mat in bpy.data.materials}
     for act in list(bpy.data.actions):
         arm_tag = act.get('wc3_armature_name', None)
         obj_tag = act.get('wc3_object_name', None)
@@ -538,7 +659,7 @@ def purge_orphaned_wc3_actions():
                 bpy.data.actions.remove(act)
             except Exception:
                 pass
-        elif obj_tag and obj_tag not in existing_meshes:
+        elif obj_tag and obj_tag not in (existing_materials if act.get('wc3_channel') == 'shader' else existing_objects):
             try:
                 bpy.data.actions.remove(act)
             except Exception:
@@ -551,633 +672,242 @@ def purge_orphaned_wc3_actions():
 
 
 def create_particle_emitter_systems(model, armatureObject, bone_names, bpyImages, global_scale=0.03):
-    """
-    Convert Warcraft 3 ParticleEmitter2 into functional Blender particle systems
-    (exact original node setup preserved for 100% Blender compatibility).
-    """
-    if not getattr(model, 'particle_emitters_2', None):
-        return []
+    from . import particles
+    return particles.create_systems(model, armatureObject, bone_names, bpyImages, global_scale)
 
-    col_name = "WarCraft 3 Particles"
-    part_col = bpy.data.collections.get(col_name)
-    if not part_col:
-        part_col = bpy.data.collections.new(col_name)
-        bpy.context.scene.collection.children.link(part_col)
+def _layer_texture_nodes(nodes, links, layer, image, model, material_index, layer_index):
+    """A separate UV/TXAN chain per layer; parsers already flip MDX's V axis."""
+    tag = f'Mat{material_index}_L{layer_index}'
+    uv = nodes.new('ShaderNodeUVMap')
+    uv.name = f'LayerUV_{tag}'
+    uv.uv_map = 'UVMap' if layer.coord_id == 0 else f'UVMap.{layer.coord_id:03d}'
+    vector = uv.outputs['UV']
+    ta_id = layer.texture_animation_id
+    if model and ta_id is not None and 0 <= ta_id < len(model.texture_animations):
+        center = nodes.new('ShaderNodeVectorMath')
+        center.name = f'UVCenter_{tag}'
+        center.operation = 'ADD'
+        center.inputs[1].default_value = (-0.5, -0.5, 0.0)
+        links.new(vector, center.inputs[0])
+        mapping = nodes.new('ShaderNodeMapping')
+        mapping.name = f'Mapping_{tag}'
+        mapping.vector_type = 'POINT'  # R * S about the centered UV, then T.
+        links.new(center.outputs['Vector'], mapping.inputs['Vector'])
+        restore = nodes.new('ShaderNodeVectorMath')
+        restore.name = f'UVRestore_{tag}'
+        restore.operation = 'ADD'
+        restore.inputs[1].default_value = (0.5, 0.5, 0.0)
+        links.new(mapping.outputs['Vector'], restore.inputs[0])
+        vector = restore.outputs['Vector']
+    tex = nodes.new('ShaderNodeTexImage')
+    tex.name = f'LayerImage_{tag}'
+    tex.image = image
+    links.new(vector, tex.inputs['Vector'])
+    # Missing images are white in wc3render, not magenta shader errors.
+    if image:
+        return tex.outputs['Color'], tex.outputs['Alpha']
+    white = nodes.new('ShaderNodeRGB')
+    white.outputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
+    alpha = nodes.new('ShaderNodeValue')
+    alpha.outputs[0].default_value = 1.0
+    return white.outputs[0], alpha.outputs[0]
 
-    inst_col_name = "WarCraft 3 Particle Instances"
-    inst_col = bpy.data.collections.get(inst_col_name)
-    if not inst_col:
-        inst_col = bpy.data.collections.new(inst_col_name)
-        part_col.children.link(inst_col)
-    inst_col.hide_viewport = True
-    inst_col.hide_render = True
 
-    s = global_scale
-    created_systems = []
-    bonesByObjectId = {node.node.id: bone_names[index] for index, node in enumerate(model.nodes)}
+def _layer_alpha_nodes(nodes, links, layer, texture_alpha, object_alpha, model,
+                       material_index, layer_index):
+    tag = f'Mat{material_index}_L{layer_index}'
+    multiplier = nodes.new('ShaderNodeMath')
+    multiplier.name = f'LayerAlpha_{tag}'
+    multiplier.operation = 'MULTIPLY'
+    multiplier.inputs[1].default_value = layer.alpha
+    links.new(object_alpha, multiplier.inputs[0])
+    _record_alpha_node(model, material_index, layer_index, multiplier.name)
+    alpha = nodes.new('ShaderNodeMath')
+    alpha.name = f'LayerObjectAlpha_{tag}'
+    alpha.operation = 'MULTIPLY'
+    links.new(texture_alpha, alpha.inputs[0])
+    links.new(multiplier.outputs[0], alpha.inputs[1])
+    result = alpha.outputs[0]
+    if filter_mode_semantics(layer.filter_mode) == 'alpha_key':
+        cutoff = nodes.new('ShaderNodeMath')
+        cutoff.name = f'AlphaKey_{tag}'
+        cutoff.operation = 'LESS_THAN'
+        cutoff.inputs[1].default_value = WC3_ALPHA_KEY_REF
+        links.new(result, cutoff.inputs[0])
+        visible = nodes.new('ShaderNodeMath')
+        visible.name = f'AlphaKeyVisible_{tag}'
+        visible.operation = 'SUBTRACT'
+        visible.inputs[0].default_value = 1.0
+        links.new(cutoff.outputs[0], visible.inputs[1])
+        result = visible.outputs[0]  # equality at 75/255 survives, including in 5.x.
+    return result
 
-    for emitter_idx, emitter in enumerate(model.particle_emitters_2):
-        bone_name = bonesByObjectId.get(emitter.node.id) if emitter.node else None
-        if bone_name is None:
-            continue
-        emitter_name = emitter.node.name or f"Emitter_{emitter_idx}"
 
-        pw = max(emitter.width * 0.5 * s, 0.15)
-        pl = max(emitter.length * 0.5 * s, 0.15)
-        bb_verts = [(-pw, 0.0, -pl), (pw, 0.0, -pl), (pw, 0.0, pl), (-pw, 0.0, pl)]
-        bb_faces = [(0, 1, 2, 3)]
-        bb_mesh = bpy.data.meshes.new(f"W3_Quad_{emitter_name}_{emitter_idx}")
-        bb_mesh.from_pydata(bb_verts, (), bb_faces)
-
-        bb_mesh.uv_layers.new()
-        uv_layer = bb_mesh.uv_layers.active.data
-        uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
-        for loop in bb_mesh.loops:
-            uv_layer[loop.index].uv = uvs[loop.vertex_index]
-
-        bb_obj = bpy.data.objects.new(f"W3_Inst_{emitter_name}_{emitter_idx}", bb_mesh)
-        bb_obj.location = (0.0, 0.0, -1000.0)
-        inst_col.objects.link(bb_obj)
-
-        mat_name = f"W3_PartMat_{emitter_name}_{emitter_idx}"
-        mat = bpy.data.materials.new(name=mat_name)
-        mat.use_nodes = True
-        mat.use_backface_culling = False
-        if hasattr(mat, 'blend_method'):
-            mat.blend_method = 'BLEND'
-        if hasattr(mat, 'surface_render_method'):
-            mat.surface_render_method = 'BLENDED'
-        if hasattr(mat, 'show_transparent_back'):
-            mat.show_transparent_back = True
-
-        nodes = mat.node_tree.nodes
-        links = mat.node_tree.links
-        nodes.clear()
-
-        out_node = nodes.new('ShaderNodeOutputMaterial')
-        out_node.location = (700, 0)
-
-        p_info = nodes.new('ShaderNodeParticleInfo')
-        p_info.location = (-900, 200)
-
-        div_t = nodes.new('ShaderNodeMath')
-        div_t.operation = 'DIVIDE'
-        div_t.location = (-700, 200)
-        links.new(p_info.outputs['Age'], div_t.inputs[0])
-        links.new(p_info.outputs['Lifetime'], div_t.inputs[1])
-
-        ramp = nodes.new('ShaderNodeValToRGB')
-        ramp.location = (-450, 200)
-        c0 = emitter.segment_colors[0] if len(emitter.segment_colors) > 0 else (1.0, 1.0, 1.0)
-        c1 = emitter.segment_colors[1] if len(emitter.segment_colors) > 1 else (1.0, 1.0, 1.0)
-        c2 = emitter.segment_colors[2] if len(emitter.segment_colors) > 2 else (1.0, 1.0, 1.0)
-        a0 = (emitter.segment_alphas[0] / 255.0) if len(emitter.segment_alphas) > 0 else 1.0
-        a1 = (emitter.segment_alphas[1] / 255.0) if len(emitter.segment_alphas) > 1 else 1.0
-        a2 = (emitter.segment_alphas[2] / 255.0) if len(emitter.segment_alphas) > 2 else 0.0
-
-        ramp.color_ramp.elements[0].position = 0.0
-        ramp.color_ramp.elements[0].color = (c0[0], c0[1], c0[2], a0)
-        ramp.color_ramp.elements[1].position = 1.0
-        ramp.color_ramp.elements[1].color = (c2[0], c2[1], c2[2], a2)
-        t_mid = getattr(emitter, 'time_middle', 0.5)
-        if t_mid <= 0.0 or t_mid >= 1.0:
-            t_mid = 0.5
-        mid_el = ramp.color_ramp.elements.new(max(min(t_mid, 0.95), 0.05))
-        mid_el.color = (c1[0], c1[1], c1[2], a1)
-        links.new(div_t.outputs['Value'], ramp.inputs['Fac'])
-
-        tex_img = bpyImages[emitter.texture_id] if (0 <= emitter.texture_id < len(bpyImages)) else None
-        cols = max(emitter.columns, 1)
-        rows = max(emitter.rows, 1)
-
-        if cols > 1 or rows > 1:
-            t_coord = nodes.new('ShaderNodeTexCoord')
-            t_coord.location = (-900, -200)
-            sep_uv = nodes.new('ShaderNodeSeparateXYZ')
-            sep_uv.location = (-700, -200)
-            links.new(t_coord.outputs['UV'], sep_uv.inputs['Vector'])
-
-            tot_frames = float(cols * rows)
-            mul_f = nodes.new('ShaderNodeMath')
-            mul_f.operation = 'MULTIPLY'
-            mul_f.inputs[1].default_value = tot_frames
-            mul_f.location = (-500, -200)
-            links.new(div_t.outputs['Value'], mul_f.inputs[0])
-
-            flr_f = nodes.new('ShaderNodeMath')
-            flr_f.operation = 'FLOOR'
-            flr_f.location = (-350, -200)
-            links.new(mul_f.outputs['Value'], flr_f.inputs[0])
-
-            mod_c = nodes.new('ShaderNodeMath')
-            mod_c.operation = 'MODULO'
-            mod_c.inputs[1].default_value = float(cols)
-            mod_c.location = (-200, -100)
-            links.new(flr_f.outputs['Value'], mod_c.inputs[0])
-
-            div_r = nodes.new('ShaderNodeMath')
-            div_r.operation = 'DIVIDE'
-            div_r.inputs[1].default_value = float(cols)
-            div_r.location = (-200, -300)
-            links.new(flr_f.outputs['Value'], div_r.inputs[0])
-
-            flr_r = nodes.new('ShaderNodeMath')
-            flr_r.operation = 'FLOOR'
-            flr_r.location = (-50, -300)
-            links.new(div_r.outputs['Value'], flr_r.inputs[0])
-
-            add_u = nodes.new('ShaderNodeMath')
-            add_u.operation = 'ADD'
-            add_u.location = (-50, -100)
-            links.new(sep_uv.outputs['X'], add_u.inputs[0])
-            links.new(mod_c.outputs['Value'], add_u.inputs[1])
-
-            div_u = nodes.new('ShaderNodeMath')
-            div_u.operation = 'DIVIDE'
-            div_u.inputs[1].default_value = float(cols)
-            div_u.location = (100, -100)
-            links.new(add_u.outputs['Value'], div_u.inputs[0])
-
-            sub_r = nodes.new('ShaderNodeMath')
-            sub_r.operation = 'SUBTRACT'
-            sub_r.inputs[0].default_value = float(rows - 1)
-            sub_r.location = (100, -300)
-            links.new(flr_r.outputs['Value'], sub_r.inputs[1])
-
-            add_v = nodes.new('ShaderNodeMath')
-            add_v.operation = 'ADD'
-            add_v.location = (250, -300)
-            links.new(sep_uv.outputs['Y'], add_v.inputs[0])
-            links.new(sub_r.outputs['Value'], add_v.inputs[1])
-
-            div_v = nodes.new('ShaderNodeMath')
-            div_v.operation = 'DIVIDE'
-            div_v.inputs[1].default_value = float(rows)
-            div_v.location = (400, -300)
-            links.new(add_v.outputs['Value'], div_v.inputs[0])
-
-            comb = nodes.new('ShaderNodeCombineXYZ')
-            comb.location = (550, -200)
-            links.new(div_u.outputs['Value'], comb.inputs['X'])
-            links.new(div_v.outputs['Value'], comb.inputs['Y'])
-
-            tex_node = nodes.new('ShaderNodeTexImage')
-            tex_node.image = tex_img
-            tex_node.location = (700, -200)
-            links.new(comb.outputs['Vector'], tex_node.inputs['Vector'])
+def _layer_surface(nodes, links, layer, color, alpha, material_index, layer_index):
+    """One surface contribution. Add/mod preview is an intentional approximation."""
+    tag = f'Mat{material_index}_L{layer_index}'
+    family = filter_mode_semantics(layer.filter_mode)
+    if family == 'add' or ((layer.shading_flags & 0x1) and family not in ('modulate', 'modulate_2x')):
+        surface = nodes.new('ShaderNodeEmission')
+        surface.name = f'LayerEmission_{tag}'
+        links.new(color, surface.inputs['Color'])
+        if family == 'add':
+            links.new(alpha, surface.inputs['Strength'])
         else:
-            tex_node = nodes.new('ShaderNodeTexImage')
-            tex_node.image = tex_img
-            tex_node.location = (-150, -100)
-
-        if emitter.filter_mode == 1:
-            add_shader = nodes.new('ShaderNodeAddShader')
-            add_shader.location = (450, 0)
-            transp = nodes.new('ShaderNodeBsdfTransparent')
-            transp.location = (250, 100)
-            emis = nodes.new('ShaderNodeEmission')
-            emis.location = (250, -100)
-
-            if tex_img:
-                mix_col = nodes.new('ShaderNodeMix')
-                mix_col.data_type = 'RGBA'
-                mix_col.blend_type = 'MULTIPLY'
-                mix_col.location = (50, 0)
-                mix_col.inputs[0].default_value = 1.0
-                links.new(ramp.outputs['Color'], mix_col.inputs[6])
-                links.new(tex_node.outputs['Color'], mix_col.inputs[7])
-                links.new(mix_col.outputs[2], emis.inputs['Color'])
-
-                mul_a = nodes.new('ShaderNodeMath')
-                mul_a.operation = 'MULTIPLY'
-                mul_a.location = (50, -200)
-                links.new(ramp.outputs['Alpha'], mul_a.inputs[0])
-                links.new(tex_node.outputs['Alpha'], mul_a.inputs[1])
-
-                scale_emis = nodes.new('ShaderNodeMath')
-                scale_emis.operation = 'MULTIPLY'
-                scale_emis.inputs[1].default_value = 2.5
-                scale_emis.location = (200, -200)
-                links.new(mul_a.outputs['Value'], scale_emis.inputs[0])
-                links.new(scale_emis.outputs['Value'], emis.inputs['Strength'])
-            else:
-                links.new(ramp.outputs['Color'], emis.inputs['Color'])
-                emis.inputs['Strength'].default_value = a1 * 2.5
-
-            links.new(transp.outputs['BSDF'], add_shader.inputs[0])
-            links.new(emis.outputs['Emission'], add_shader.inputs[1])
-            links.new(add_shader.outputs['Shader'], out_node.inputs['Surface'])
-        else:
-            bsdf = nodes.new('ShaderNodeBsdfPrincipled')
-            bsdf.location = (300, 0)
-            if 'Roughness' in bsdf.inputs:
-                bsdf.inputs['Roughness'].default_value = 0.5
-            if tex_img:
-                mix_col = nodes.new('ShaderNodeMix')
-                mix_col.data_type = 'RGBA'
-                mix_col.blend_type = 'MULTIPLY'
-                mix_col.location = (50, 0)
-                mix_col.inputs[0].default_value = 1.0
-                links.new(ramp.outputs['Color'], mix_col.inputs[6])
-                links.new(tex_node.outputs['Color'], mix_col.inputs[7])
-                links.new(mix_col.outputs[2], bsdf.inputs['Base Color'])
-                links.new(mix_col.outputs[2], bsdf.inputs['Emission Color'])
-                bsdf.inputs['Emission Strength'].default_value = 1.0
-
-                mul_a = nodes.new('ShaderNodeMath')
-                mul_a.operation = 'MULTIPLY'
-                mul_a.location = (50, -200)
-                links.new(ramp.outputs['Alpha'], mul_a.inputs[0])
-                links.new(tex_node.outputs['Alpha'], mul_a.inputs[1])
-                links.new(mul_a.outputs['Value'], bsdf.inputs['Alpha'])
-            else:
-                links.new(ramp.outputs['Color'], bsdf.inputs['Base Color'])
-                links.new(ramp.outputs['Alpha'], bsdf.inputs['Alpha'])
-            links.new(bsdf.outputs['BSDF'], out_node.inputs['Surface'])
-
-        bb_mesh.materials.append(mat)
-
-        em_mesh = bpy.data.meshes.new(f"W3_Em_{emitter_name}_{emitter_idx}")
-        em_mesh.from_pydata([(0.0, 0.0, 0.0)], (), ())
-        emitter_obj = bpy.data.objects.new(f"W3_Emitter_{emitter_name}_{emitter_idx}", em_mesh)
-        part_col.objects.link(emitter_obj)
-        emitter_obj.parent = armatureObject
-        emitter_obj.parent_type = 'BONE'
-        emitter_obj.parent_bone = bone_name
-        emitter_obj.location = (0.0, 0.0, 0.0)
-        emitter_obj.rotation_euler = (0.0, 0.0, 0.0)
-
-        emitter_meta = {
-            'wc3_type': 'emitter',
-            'wc3_emitter_name': emitter_name,
-            'wc3_bone': bone_name,
-            'wc3_speed': float(emitter.speed * s),
-            'wc3_variation': float(emitter.variation),
-            'wc3_cone_angle': float(getattr(emitter, 'cone_angle', 0.0)),
-            'wc3_gravity': float(getattr(emitter, 'gravity', 0.0) * s),
-            'wc3_life_span': float(emitter.life_span),
-            'wc3_emission_rate': float(emitter.emission_rate),
-            'wc3_width': float(emitter.width * s),
-            'wc3_length': float(emitter.length * s),
-            'wc3_filter_mode': int(emitter.filter_mode),
-            'wc3_rows': int(emitter.rows),
-            'wc3_columns': int(emitter.columns),
-            'wc3_colors': [[float(x) for x in c] for c in emitter.segment_colors],
-            'wc3_alphas': [float(a / 255.0) for a in emitter.segment_alphas],
-            'wc3_time_middle': float(getattr(emitter, 'time_middle', 0.5)),
-        }
-        if tex_img:
-            emitter_meta['wc3_texture'] = tex_img.name
-
-        for k, v in emitter_meta.items():
-            emitter_obj[k] = v
-
-        if bone_name in armatureObject.data.bones:
-            b_data = armatureObject.data.bones[bone_name]
-            for k, v in emitter_meta.items():
-                b_data[k] = v
-
-        try:
-            ps_mod = emitter_obj.modifiers.new(name="W3_Particles", type='PARTICLE_SYSTEM')
-            ps_set = ps_mod.particle_system.settings
-            ps_set.type = 'EMITTER'
-            ps_set.physics_type = 'NEWTON'
-            ps_set.count = int(min(max(emitter.emission_rate * 2.0, 15), 80))
-            ps_set.lifetime = int(min(max(emitter.life_span * 30.0, 8), 45))
-            ps_set.normal_factor = max(emitter.speed * s * 0.4, 0.15)
-            ps_set.factor_random = min(max(emitter.variation, 0.1), 0.6)
-            ps_set.effector_weights.gravity = 0.0
-            ps_set.render_type = 'OBJECT'
-            ps_set.instance_object = bb_obj
-            ps_set.particle_size = 1.0
-            ps_set.size_random = 0.3
-            ps_set.display_size = 0.05
-        except Exception as e:
-            print(f"[WarCraft 3] Error configuring particle system: {e}")
-
-        created_systems.append(emitter_obj)
-
-    return created_systems
+            surface.inputs['Strength'].default_value = 1.0
+        return surface.outputs[0]
+    if family in ('modulate', 'modulate_2x'):
+        # shortcut: Blender cannot select framebuffer blend_mul. Colored
+        # transparency approximates it; metadata keeps the true engine equation.
+        factor = nodes.new('ShaderNodeMixRGB')
+        factor.name = f'LayerModulate_{tag}'
+        factor.blend_type = 'MIX'
+        factor.inputs[1].default_value = (1, 1, 1, 1)
+        links.new(alpha, factor.inputs[0])
+        if family == 'modulate_2x':
+            twice = nodes.new('ShaderNodeVectorMath')
+            twice.operation = 'SCALE'
+            twice.inputs['Scale'].default_value = 2.0
+            links.new(color, twice.inputs[0])
+            color = twice.outputs['Vector']
+        links.new(color, factor.inputs[2])
+        transparent = nodes.new('ShaderNodeBsdfTransparent')
+        links.new(factor.outputs[0], transparent.inputs['Color'])
+        return transparent.outputs[0]
+    surface = nodes.new('ShaderNodeBsdfPrincipled')
+    surface.name = f'LayerBSDF_{tag}'
+    surface.inputs['Roughness'].default_value = 0.8
+    surface.inputs['Metallic'].default_value = 0.0
+    if 'Specular IOR Level' in surface.inputs:
+        surface.inputs['Specular IOR Level'].default_value = 0.0
+    links.new(color, surface.inputs['Base Color'])
+    # Alpha is mixed once, outside this closure. Opaque ignores texture alpha.
+    surface.inputs['Alpha'].default_value = 1.0
+    return surface.outputs[0]
 
 
 def create_warcraft3_material(material, material_index, bpyImages, model=None, team_color_rgb=(1.0, 0.0, 0.0)):
     layers = material.layers
     if not layers:
-        mat = bpy.data.materials.new(name=f"Material_{material_index}")
+        mat = bpy.data.materials.new(name=f'Material_{material_index}')
         mat.use_nodes = True
         return mat
-
     layer0 = layers[0]
-    tex0 = bpyImages[layer0.texture_id] if layer0.texture_id < len(bpyImages) else None
-
-    effective_layer0 = layer0
-    if (
-        len(layers) >= 2
-        and model is not None
-        and 0 <= layer0.texture_id < len(model.textures)
-        and model.textures[layer0.texture_id].replaceable_id == 1
-        and layer0.filter_mode == 0
-    ):
-        layer1 = layers[1]
-        tex1 = bpyImages[layer1.texture_id] if layer1.texture_id < len(bpyImages) else None
-        if tex1 and layer1.filter_mode in (1, 2):
-            comp_name = f"{tex1.name}_TeamColor"
-            tex0 = composite_team_color_over_texture(team_color_rgb, tex1, comp_name)
-            effective_layer0 = layer1
-
-    mat_name = tex0.name if tex0 else f"Material_{material_index}"
-
-    bpyMaterial = bpy.data.materials.new(name=mat_name)
-    bpyMaterial.use_nodes = True
-    nodes = bpyMaterial.node_tree.nodes
-    links = bpyMaterial.node_tree.links
+    tex0 = bpyImages[layer0.texture_id] if 0 <= layer0.texture_id < len(bpyImages) else None
+    mat = bpy.data.materials.new(name=tex0.name if tex0 else f'Material_{material_index}')
+    mat.use_nodes = True
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
     nodes.clear()
-
-    output_node = nodes.new('ShaderNodeOutputMaterial')
-    output_node.location = (650, 0)
-
+    output = nodes.new('ShaderNodeOutputMaterial')
     obj_info = nodes.new('ShaderNodeObjectInfo')
-    obj_info.location = (-650, 150)
-
-    is_two_sided = bool(effective_layer0.shading_flags & 0x10)
-    if is_two_sided:
-        bpyMaterial.use_backface_culling = False
-    else:
-        bpyMaterial.use_backface_culling = True
-
-    primary_mode = layer0.filter_mode
-    is_unshaded = bool(effective_layer0.shading_flags & 0x1)
-
-    bpyMaterial['wc3_filter_mode'] = int(primary_mode)
-    bpyMaterial['wc3_blend'] = FILTER_MODE_NAMES.get(primary_mode, 'none')
-    bpyMaterial['wc3_unshaded'] = bool(is_unshaded or primary_mode in (3, 4))
-    bpyMaterial['wc3_two_sided'] = bool(is_two_sided)
-    bpyMaterial['wc3_layer_alpha'] = float(effective_layer0.alpha)
-    bpyMaterial['wc3_coord_id'] = int(effective_layer0.coord_id)
-    bpyMaterial['wc3_mat_index'] = int(material_index)
-
-    sec_layers_info = []
-    self_illum_alpha = 0.0
-    start_sec_idx = 2 if (effective_layer0 is not layer0) else 1
-    for l_idx, l_obj in enumerate(layers[start_sec_idx:], start=start_sec_idx):
-        l_tex = bpyImages[l_obj.texture_id] if (0 <= l_obj.texture_id < len(bpyImages)) else None
-        if l_tex:
-            is_same = bool(l_obj.texture_id == effective_layer0.texture_id)
-            if is_same and (l_obj.filter_mode in (3, 4) or (l_obj.shading_flags & 0x1)):
-                self_illum_alpha = max(self_illum_alpha, float(l_obj.alpha))
-            sec_layers_info.append({
-                'layer_index': int(l_idx),
-                'tex_name': l_tex.name,
-                'texture_id': int(l_obj.texture_id),
-                'same_as_base': is_same,
-                'filter_mode': int(l_obj.filter_mode),
-                'alpha': float(l_obj.alpha),
-                'two_sided': bool(l_obj.shading_flags & 0x10),
-                'unshaded': bool(l_obj.shading_flags & 0x1),
+    settings = material_mode_settings(layer0.filter_mode)
+    mat['wc3_filter_mode'] = int(layer0.filter_mode)
+    mat['wc3_blend'] = FILTER_MODE_NAMES.get(layer0.filter_mode, 'none')
+    mat['wc3_blend_family'] = settings['family']
+    mat['wc3_blend_equation'] = settings['equation']
+    mat['wc3_alpha_threshold'] = settings['alpha_threshold'] if settings['alpha_threshold'] is not None else -1.0
+    mat['wc3_depth_write'] = settings['depth_write']
+    mat['wc3_unshaded'] = bool(layer0.shading_flags & 1)
+    mat['wc3_two_sided'] = bool(layer0.shading_flags & 0x10)
+    mat['wc3_layer_alpha'] = float(layer0.alpha)
+    mat['wc3_coord_id'] = int(layer0.coord_id)
+    mat['wc3_texture_animation_id'] = layer0.texture_animation_id if layer0.texture_animation_id is not None else -1
+    mat['wc3_mat_index'] = int(material_index)
+    # shortcut: one Blender node tree cannot reproduce independent raster/depth
+    # passes per layer. Keep every layer and its metadata for the GLB exporter.
+    mat['wc3_preview_approximation'] = 'single_surface_layers; additive/modulate framebuffer approximation'
+    mat.use_backface_culling = not any(layer.shading_flags & 0x10 for layer in layers)
+    if hasattr(mat, 'blend_method'):
+        mat.blend_method = 'CLIP' if settings['family'] == 'alpha_key' else 'HASHED'
+        if settings['family'] == 'alpha_key' and hasattr(mat, 'alpha_threshold'):
+            mat.alpha_threshold = WC3_ALPHA_KEY_REF
+    if hasattr(mat, 'surface_render_method'):
+        # Continuous blend avoids hashed stippling on WC3 alpha surfaces and
+        # retains additive radiance at zero coverage. Geoset submission order
+        # below preserves priority planes for equal-origin EEVEE transparent draws.
+        mat.surface_render_method = 'BLENDED' if settings['family'] in ('add', 'blend') else 'DITHERED'
+    secondary = []
+    self_illum = 0.0
+    current = None
+    for index, layer in enumerate(layers):
+        image = bpyImages[layer.texture_id] if 0 <= layer.texture_id < len(bpyImages) else None
+        if index:
+            secondary.append({
+                'layer_index': index, 'tex_name': image.name if image else '',
+                'texture_id': int(layer.texture_id), 'same_as_base': layer.texture_id == layer0.texture_id,
+                'filter_mode': int(layer.filter_mode), 'alpha': float(layer.alpha),
+                'two_sided': bool(layer.shading_flags & 0x10), 'unshaded': bool(layer.shading_flags & 1),
+                'coord_id': int(layer.coord_id),
+                'texture_animation_id': layer.texture_animation_id if layer.texture_animation_id is not None else -1,
             })
-    bpyMaterial['wc3_sec_layers'] = sec_layers_info
-    bpyMaterial['wc3_self_illum'] = float(self_illum_alpha)
-
-    # CASE 1: Standalone Additive / AddAlpha Material (FilterMode 3 or 4)
-    if primary_mode in (3, 4):
-        bpyMaterial.use_backface_culling = False
-        if hasattr(bpyMaterial, 'blend_method'):
-            bpyMaterial.blend_method = 'BLEND'
-        if hasattr(bpyMaterial, 'surface_render_method'):
-            bpyMaterial.surface_render_method = 'BLENDED'
-        if hasattr(bpyMaterial, 'show_transparent_back'):
-            bpyMaterial.show_transparent_back = True
-        if hasattr(bpyMaterial, 'use_transparency_overlap'):
-            bpyMaterial.use_transparency_overlap = True
-
-        add_shader = nodes.new('ShaderNodeAddShader')
-        add_shader.location = (400, 0)
-
-        transp_bsdf = nodes.new('ShaderNodeBsdfTransparent')
-        transp_bsdf.location = (150, 100)
-        transp_bsdf.inputs['Color'].default_value = (1.0, 1.0, 1.0, 1.0)
-
-        emis_node = nodes.new('ShaderNodeEmission')
-        emis_node.location = (150, -100)
-
-        if tex0:
-            tex_node = nodes.new('ShaderNodeTexImage')
-            tex_node.name = f"LayerImage_Mat{material_index}_L0"
-            tex_node.image = tex0
-            tex_node.location = (-350, 0)
-
-            if layer0.texture_animation_id is not None and model and layer0.texture_animation_id < len(model.texture_animations):
-                coord_node = nodes.new('ShaderNodeTexCoord')
-                coord_node.location = (-750, 0)
-                map_node = nodes.new('ShaderNodeMapping')
-                map_node.name = f"Mapping_Mat{material_index}_L0"
-                map_node.location = (-550, 0)
-                links.new(coord_node.outputs['UV'], map_node.inputs['Vector'])
-                links.new(map_node.outputs['Vector'], tex_node.inputs['Vector'])
-
-            mix_col = nodes.new('ShaderNodeMix')
-            mix_col.data_type = 'RGBA'
-            mix_col.blend_type = 'MULTIPLY'
-            mix_col.location = (-100, -50)
-            mix_col.inputs[0].default_value = 1.0
-            links.new(obj_info.outputs['Color'], mix_col.inputs[6])
-            links.new(tex_node.outputs['Color'], mix_col.inputs[7])
-            links.new(mix_col.outputs[2], emis_node.inputs['Color'])
-
-            math_a = nodes.new('ShaderNodeMath')
-            math_a.operation = 'MULTIPLY'
-            math_a.location = (-100, 150)
-            links.new(tex_node.outputs['Alpha'], math_a.inputs[0])
-            links.new(obj_info.outputs['Alpha'], math_a.inputs[1])
-
-            # A KMTA track replaces the static layer alpha, so it needs the multiplier node even at alpha 1.
-            if layer0.alpha < 0.999 or layer0.material_alpha:
-                math_layer_a = nodes.new('ShaderNodeMath')
-                math_layer_a.name = f"LayerAlpha_Mat{material_index}_L0"
-                math_layer_a.operation = 'MULTIPLY'
-                math_layer_a.location = (50, 150)
-                links.new(math_a.outputs['Value'], math_layer_a.inputs[0])
-                math_layer_a.inputs[1].default_value = layer0.alpha
-                links.new(math_layer_a.outputs['Value'], emis_node.inputs['Strength'])
-                _record_alpha_node(model, material_index, 0, math_layer_a.name)
+            if layer.texture_id == layer0.texture_id and layer.filter_mode in (3, 4):
+                self_illum = max(self_illum, float(layer.alpha))
+        color, texture_alpha = _layer_texture_nodes(nodes, links, layer, image, model, material_index, index)
+        tinted = nodes.new('ShaderNodeMixRGB')
+        tinted.blend_type = 'MULTIPLY'
+        tinted.inputs[0].default_value = 1.0
+        links.new(obj_info.outputs['Color'], tinted.inputs[1])
+        links.new(color, tinted.inputs[2])
+        alpha = _layer_alpha_nodes(nodes, links, layer, texture_alpha, obj_info.outputs['Alpha'],
+                                   model, material_index, index)
+        surface = _layer_surface(nodes, links, layer, tinted.outputs[0], alpha, material_index, index)
+        family = filter_mode_semantics(layer.filter_mode)
+        if current is None:
+            transparent = nodes.new('ShaderNodeBsdfTransparent')
+            current = transparent.outputs[0]
+        if family == 'add':
+            add = nodes.new('ShaderNodeAddShader')
+            links.new(current, add.inputs[0])
+            links.new(surface, add.inputs[1])
+            current = add.outputs[0]
+        elif family in ('modulate', 'modulate_2x'):
+            if index == 0:
+                current = surface
             else:
-                links.new(math_a.outputs['Value'], emis_node.inputs['Strength'])
+                # shortcut: attenuation of the existing closure is not true
+                # framebuffer multiply, but never silently discard this layer.
+                mix = nodes.new('ShaderNodeMixShader')
+                links.new(alpha, mix.inputs[0])
+                links.new(current, mix.inputs[1])
+                links.new(surface, mix.inputs[2])
+                current = mix.outputs[0]
+        elif family == 'opaque':
+            # Fading opaque is promoted to blend, just as in wc3_model.gd.
+            tag = f'Mat{material_index}_L{index}'
+            geoset = nodes.new('ShaderNodeMath')
+            geoset.name = f'GeosetVisible_{tag}'
+            geoset.operation = 'GREATER_THAN'
+            geoset.inputs[1].default_value = 0.004
+            links.new(obj_info.outputs['Alpha'], geoset.inputs[0])
+            combined = nodes[f'LayerAlpha_{tag}'].outputs[0]
+            fade = nodes.new('ShaderNodeMath')
+            fade.name = f'OpaqueFade_{tag}'
+            fade.operation = 'LESS_THAN'
+            fade.inputs[1].default_value = 0.99
+            links.new(combined, fade.inputs[0])
+            opacity = nodes.new('ShaderNodeMixRGB')
+            links.new(fade.outputs[0], opacity.inputs[0])
+            opacity.inputs[1].default_value = (1, 1, 1, 1)
+            links.new(alpha, opacity.inputs[2])
+            gate = nodes.new('ShaderNodeMath')
+            gate.operation = 'MULTIPLY'
+            links.new(opacity.outputs[0], gate.inputs[0])
+            links.new(geoset.outputs[0], gate.inputs[1])
+            mix = nodes.new('ShaderNodeMixShader')
+            links.new(gate.outputs[0], mix.inputs[0])
+            links.new(current, mix.inputs[1])
+            links.new(surface, mix.inputs[2])
+            current = mix.outputs[0]
         else:
-            links.new(obj_info.outputs['Color'], emis_node.inputs['Color'])
-            links.new(obj_info.outputs['Alpha'], emis_node.inputs['Strength'])
-
-        links.new(transp_bsdf.outputs['BSDF'], add_shader.inputs[0])
-        links.new(emis_node.outputs['Emission'], add_shader.inputs[1])
-        links.new(add_shader.outputs['Shader'], output_node.inputs['Surface'])
-        return bpyMaterial
-
-    # CASE 2: Modulate Material (FilterMode 5 or 6)
-    elif primary_mode in (5, 6):
-        bpyMaterial.use_backface_culling = False
-        if hasattr(bpyMaterial, 'blend_method'):
-            bpyMaterial.blend_method = 'BLEND'
-        if hasattr(bpyMaterial, 'surface_render_method'):
-            bpyMaterial.surface_render_method = 'BLENDED'
-
-        transp_bsdf = nodes.new('ShaderNodeBsdfTransparent')
-        transp_bsdf.location = (300, 0)
-
-        if tex0:
-            tex_node = nodes.new('ShaderNodeTexImage')
-            tex_node.image = tex0
-            tex_node.location = (-350, 0)
-
-            mix_col = nodes.new('ShaderNodeMix')
-            mix_col.data_type = 'RGBA'
-            mix_col.blend_type = 'MULTIPLY'
-            mix_col.location = (-50, 0)
-            mix_col.inputs[0].default_value = 1.0
-            links.new(obj_info.outputs['Color'], mix_col.inputs[6])
-            links.new(tex_node.outputs['Color'], mix_col.inputs[7])
-            links.new(mix_col.outputs[2], transp_bsdf.inputs['Color'])
-        else:
-            links.new(obj_info.outputs['Color'], transp_bsdf.inputs['Color'])
-
-        links.new(transp_bsdf.outputs['BSDF'], output_node.inputs['Surface'])
-        return bpyMaterial
-
-    # CASE 3: Standard Surfaces (FilterMode 0: Opaque, 1: Transparent Cutoff, 2: Blend)
-    bsdf = nodes.new('ShaderNodeBsdfPrincipled')
-    bsdf.location = (300, 0)
-
-    if 'Roughness' in bsdf.inputs:
-        bsdf.inputs['Roughness'].default_value = 0.8
-    if 'Metallic' in bsdf.inputs:
-        bsdf.inputs['Metallic'].default_value = 0.0
-    if 'Specular IOR Level' in bsdf.inputs:
-        bsdf.inputs['Specular IOR Level'].default_value = 0.0
-
-    if primary_mode == 1:
-        if hasattr(bpyMaterial, 'blend_method'):
-            bpyMaterial.blend_method = 'CLIP'
-            if hasattr(bpyMaterial, 'alpha_threshold'):
-                bpyMaterial.alpha_threshold = 0.75
-        if hasattr(bpyMaterial, 'surface_render_method'):
-            bpyMaterial.surface_render_method = 'DITHERED'
-    elif primary_mode == 2:
-        if hasattr(bpyMaterial, 'blend_method'):
-            bpyMaterial.blend_method = 'BLEND'
-        if hasattr(bpyMaterial, 'surface_render_method'):
-            bpyMaterial.surface_render_method = 'BLENDED'
-    else:
-        if hasattr(bpyMaterial, 'blend_method'):
-            bpyMaterial.blend_method = 'HASHED'
-        if hasattr(bpyMaterial, 'surface_render_method'):
-            bpyMaterial.surface_render_method = 'DITHERED'
-
-    if tex0:
-        tex_node_0 = nodes.new('ShaderNodeTexImage')
-        tex_node_0.name = f"LayerImage_Mat{material_index}_L0"
-        tex_node_0.image = tex0
-        tex_node_0.location = (-350, 100)
-
-        if effective_layer0.texture_animation_id is not None and model and effective_layer0.texture_animation_id < len(model.texture_animations):
-            coord_node = nodes.new('ShaderNodeTexCoord')
-            coord_node.location = (-750, 100)
-            map_node = nodes.new('ShaderNodeMapping')
-            map_node.name = f"Mapping_Mat{material_index}_L0"
-            map_node.location = (-550, 100)
-            links.new(coord_node.outputs['UV'], map_node.inputs['Vector'])
-            links.new(map_node.outputs['Vector'], tex_node_0.inputs['Vector'])
-
-        mix_col = nodes.new('ShaderNodeMix')
-        mix_col.data_type = 'RGBA'
-        mix_col.blend_type = 'MULTIPLY'
-        mix_col.location = (-50, 100)
-        mix_col.inputs[0].default_value = 1.0
-        links.new(obj_info.outputs['Color'], mix_col.inputs[6])
-        links.new(tex_node_0.outputs['Color'], mix_col.inputs[7])
-        links.new(mix_col.outputs[2], bsdf.inputs['Base Color'])
-
-        if primary_mode == 0:
-            links.new(obj_info.outputs['Alpha'], bsdf.inputs['Alpha'])
-        else:
-            math_alpha = nodes.new('ShaderNodeMath')
-            math_alpha.operation = 'MULTIPLY'
-            math_alpha.location = (-50, -150)
-            links.new(tex_node_0.outputs['Alpha'], math_alpha.inputs[0])
-            links.new(obj_info.outputs['Alpha'], math_alpha.inputs[1])
-
-            if effective_layer0.alpha < 0.999 or effective_layer0.material_alpha:
-                math_layer_a = nodes.new('ShaderNodeMath')
-                math_layer_a.name = f"LayerAlpha_Mat{material_index}_L0"
-                math_layer_a.operation = 'MULTIPLY'
-                math_layer_a.location = (100, -150)
-                links.new(math_alpha.outputs['Value'], math_layer_a.inputs[0])
-                math_layer_a.inputs[1].default_value = effective_layer0.alpha
-                links.new(math_layer_a.outputs['Value'], bsdf.inputs['Alpha'])
-                _record_alpha_node(model, material_index, 0 if effective_layer0 is layer0 else 1, math_layer_a.name)
-            else:
-                links.new(math_alpha.outputs['Value'], bsdf.inputs['Alpha'])
-
-        if effective_layer0.shading_flags & 0x1:
-            links.new(mix_col.outputs[2], bsdf.inputs['Emission Color'])
-            bsdf.inputs['Emission Strength'].default_value = 1.0
-
-    curr_surface_output = bsdf.outputs['BSDF']
-
-    for layer_idx, layer in enumerate(layers[start_sec_idx:], start=start_sec_idx):
-        tex = bpyImages[layer.texture_id] if layer.texture_id < len(bpyImages) else None
-        if not tex:
-            continue
-
-        loc_y = -350 - 250 * (layer_idx - 1)
-        tex_node = nodes.new('ShaderNodeTexImage')
-        tex_node.name = f"LayerImage_Mat{material_index}_L{layer_idx}"
-        tex_node.image = tex
-        tex_node.location = (-350, loc_y)
-
-        if layer.texture_animation_id is not None and model and layer.texture_animation_id < len(model.texture_animations):
-            coord_node = nodes.new('ShaderNodeTexCoord')
-            coord_node.location = (-750, loc_y)
-            map_node = nodes.new('ShaderNodeMapping')
-            map_node.name = f"Mapping_Mat{material_index}_L{layer_idx}"
-            map_node.location = (-550, loc_y)
-            links.new(coord_node.outputs['UV'], map_node.inputs['Vector'])
-            links.new(map_node.outputs['Vector'], tex_node.inputs['Vector'])
-
-        if layer.filter_mode in (3, 4) or (layer.shading_flags & 0x1):
-            add_shader = nodes.new('ShaderNodeAddShader')
-            add_shader.location = (550 + 150 * (layer_idx - 1), 0)
-
-            sec_emis_node = nodes.new('ShaderNodeEmission')
-            sec_emis_node.location = (350, loc_y)
-
-            mix_c = nodes.new('ShaderNodeMix')
-            mix_c.data_type = 'RGBA'
-            mix_c.blend_type = 'MULTIPLY'
-            mix_c.location = (-100, loc_y)
-            mix_c.inputs[0].default_value = 1.0
-            links.new(obj_info.outputs['Color'], mix_c.inputs[6])
-            links.new(tex_node.outputs['Color'], mix_c.inputs[7])
-            links.new(mix_c.outputs[2], sec_emis_node.inputs['Color'])
-
-            math_a = nodes.new('ShaderNodeMath')
-            math_a.operation = 'MULTIPLY'
-            math_a.location = (150, loc_y)
-            links.new(tex_node.outputs['Alpha'], math_a.inputs[0])
-            links.new(obj_info.outputs['Alpha'], math_a.inputs[1])
-
-            scale_a = nodes.new('ShaderNodeMath')
-            scale_a.name = f"LayerAlpha_Mat{material_index}_L{layer_idx}"
-            scale_a.operation = 'MULTIPLY'
-            scale_a.location = (250, loc_y)
-            links.new(math_a.outputs['Value'], scale_a.inputs[0])
-            scale_a.inputs[1].default_value = layer.alpha
-            links.new(scale_a.outputs['Value'], sec_emis_node.inputs['Strength'])
-            _record_alpha_node(model, material_index, layer_idx, scale_a.name)
-
-            links.new(curr_surface_output, add_shader.inputs[0])
-            links.new(sec_emis_node.outputs['Emission'], add_shader.inputs[1])
-            curr_surface_output = add_shader.outputs['Shader']
-
-    links.new(curr_surface_output, output_node.inputs['Surface'])
-    return bpyMaterial
+            mix = nodes.new('ShaderNodeMixShader')
+            links.new(alpha, mix.inputs[0])
+            links.new(current, mix.inputs[1])
+            links.new(surface, mix.inputs[2])
+            current = mix.outputs[0]
+    mat['wc3_sec_layers'] = secondary
+    mat['wc3_self_illum'] = self_illum
+    links.new(current, output.inputs['Surface'])
+    return mat
 
 
 def create_mesh_objects(model, importProperties):
@@ -1243,8 +973,25 @@ def create_mesh_objects(model, importProperties):
     model.bpy_images = bpyImages
     model.bpy_materials = bpyMaterials
 
-    bpyObjects = []
-    for mesh_idx, warCraft3Mesh in enumerate(model.meshes):
+    def submission_key(mesh_index):
+        source = model.meshes[mesh_index]
+        material_id = source.material_id
+        if material_id is None or not 0 <= material_id < len(model.materials):
+            return (0, 0, 0)
+        material = model.materials[material_id]
+        mode = material.layers[0].filter_mode if material.layers else 0
+        if mode < 2:
+            return (0, 0, 0)
+        return (1, material.priority_plane, mode)
+
+    # shortcut: EEVEE sorts blended objects by origin, then submission order.
+    # Imported geosets share the armature origin: construct them in WC3 order
+    # (opaque first; translucent priority, then filter mode; stable within ties).
+    # One Blender surface still cannot schedule individual material layers or
+    # interleave PRE2/ribbons; do not move origins or change mesh/animation IDs.
+    bpyObjects = [None] * len(model.meshes)
+    for mesh_idx in sorted(range(len(model.meshes)), key=submission_key):
+        warCraft3Mesh = model.meshes[mesh_idx]
         bpyMesh = bpy.data.meshes.new(warCraft3Mesh.name)
         bpyObject = bpy.data.objects.new(warCraft3Mesh.name, bpyMesh)
         bpy.context.collection.objects.link(bpyObject)
@@ -1264,12 +1011,14 @@ def create_mesh_objects(model, importProperties):
             except Exception:
                 pass
 
-        bpyMesh.uv_layers.new()
-        uvLayer = bpyMesh.uv_layers.active.data
-        for tris in bpyMesh.polygons:
-            for loopIndex in range(tris.loop_start, tris.loop_start + tris.loop_total):
-                vertexIndex = bpyMesh.loops[loopIndex].vertex_index
-                uvLayer[loopIndex].uv = (warCraft3Mesh.uvs[vertexIndex])
+        uv_sets = getattr(warCraft3Mesh, 'uv_sets', None) or [warCraft3Mesh.uvs]
+        for set_index, uvs in enumerate(uv_sets):
+            name = 'UVMap' if set_index == 0 else f'UVMap.{set_index:03d}'
+            uv_layer = bpyMesh.uv_layers.new(name=name).data
+            for loop in bpyMesh.loops:
+                if loop.vertex_index < len(uvs):
+                    uv_layer[loop.index].uv = uvs[loop.vertex_index]
+        bpyMesh.uv_layers.active_index = 0
 
         if warCraft3Mesh.material_id is not None and warCraft3Mesh.material_id < len(bpyMaterials):
             bpyMaterial = bpyMaterials[warCraft3Mesh.material_id]
@@ -1309,7 +1058,7 @@ def create_mesh_objects(model, importProperties):
             for vertexGroupId in vertexGroupIds:
                 bpyObject.vertex_groups[str(vertexGroupId)].add([vertexIndex, ], weight, 'REPLACE')
 
-        bpyObjects.append(bpyObject)
+        bpyObjects[mesh_idx] = bpyObject
 
     return bpyObjects
 
@@ -1396,30 +1145,64 @@ def add_sequence_to_armature(sequenceName, armatureObject, actionName=None):
     sequence.action_name = actionName or sequenceName
 
 
+def _sample_track_value(track, time, start, end):
+    """Sample only keys in the MDX interval (globals use their own 0..period)."""
+    from bisect import bisect_right
+    pairs = sorted((t, v) for t, v in zip(track.times, track.values) if start <= t <= end)
+    if not pairs:
+        return None
+    times = [p[0] for p in pairs]
+    i = bisect_right(times, time) - 1
+    if i < 0:
+        return pairs[0][1]
+    if i >= len(pairs)-1 or not track.interpolation_type:
+        return pairs[i][1]
+    ta, va = pairs[i]
+    tb, vb = pairs[i+1]
+    t = (time-ta) / (tb-ta) if tb > ta else 0.0
+    if isinstance(va, (int, float)):
+        return va + (vb-va)*t
+    if len(va) == 4:
+        # Parsers store rotation values in Blender WXYZ order.
+        qa = mathutils.Quaternion(va)
+        qb = mathutils.Quaternion(vb)
+        return tuple(qa.slerp(qb, t))
+    return tuple(a+(b-a)*t for a,b in zip(va,vb))
+
+
 def _iter_track_keyframes(track, intervalStart, intervalEnd, frameTime, global_sequences):
-    """Yield (frame, value) pairs of a track within one animation sequence."""
-    if track is None or not track.times:
+    """Yield subframe keys, evaluating global endpoints BEFORE clipping a clip.
+
+    A 9-second rotation must still move in a 2-second Stand even if its next
+    authored key is at 3 seconds. Integer-frame rounding also destroys 50ms
+    flashes, which are common in Salvation Spire's KMTA tracks.
+    """
+    if track is None or not track.times or frameTime <= 0:
         return
     gsid = getattr(track, 'global_sequence_id', None)
-    isGlobal = gsid is not None and 0 <= gsid < len(global_sequences)
-    seqLen = intervalEnd - intervalStart
-    if isGlobal:
+    is_global = isinstance(gsid, int) and 0 <= gsid < len(global_sequences) and global_sequences[gsid] > 0
+    length = max(intervalEnd-intervalStart, 0)
+    if is_global:
         period = global_sequences[gsid]
-        if period <= 0:
-            period = max(seqLen, 1)
-        for index in range(track.tracks_count):
-            time = track.times[index]
-            value = track.values[index]
-            t = time
-            while t <= seqLen:
-                if t >= 0:
-                    yield (round(t / frameTime), value)
-                t += period
+        source = sorted(set([0, period]+[t for t in track.times if 0 <= t <= period]))
+        times = {0, length}
+        for repeat in range(int(length//period)+1):
+            times.update(t+repeat*period for t in source if t+repeat*period <= length)
+        # Sample rotations at frame rate: component Euler lerp between distant
+        # quaternion keys is not WC3 slerp and can rotate around the wrong axis.
+        if track.values and isinstance(track.values[0], (tuple,list)) and len(track.values[0]) == 4 and track.interpolation_type:
+            times.update(i*frameTime for i in range(int(length/frameTime)+1))
+        for t in sorted(times):
+            phase = t % period
+            if t and phase == 0:
+                phase = period
+            value = _sample_track_value(track, phase, 0, period)
+            if value is not None:
+                yield (round(t/frameTime, 8), value)
         return
-    for index in range(track.tracks_count):
-        time = track.times[index]
-        if intervalStart <= time and time <= intervalEnd:
-            yield (round((time - intervalStart) / frameTime), track.values[index])
+    for time, value in zip(track.times, track.values):
+        if intervalStart <= time <= intervalEnd:
+            yield (round((time-intervalStart)/frameTime, 8), value)
 
 
 def _create_node_channel(action, datablock, dataPath, axisCount, keyframes, interpolationType):
@@ -1438,6 +1221,7 @@ def create_armature_actions(armatureObject, model, frameTime, bone_names):
     nodes = model.nodes
     sequences = model.sequences
     global_sequences = model.global_sequences
+    model._animation_armature_name = armatureObject.name
 
     def new_action(name, sequence_name):
         old_act = bpy.data.actions.get(name)
@@ -1475,6 +1259,7 @@ def create_armature_actions(armatureObject, model, frameTime, bone_names):
         seq_duration = intervalEnd - intervalStart
         max_frame = round(seq_duration / frameTime) if frameTime > 0 else 0.0
         action = new_action(sequence.name, sequence.name)
+        action['wc3_sequence_flags'] = int(getattr(sequence, 'flags', 0) or 0)
         for indexNode, node in enumerate(nodes):
             translations = node.node.translations
             rotations = node.node.rotations
@@ -1539,6 +1324,9 @@ def create_armature_actions(armatureObject, model, frameTime, bone_names):
                         fc = create_fcurve(action, armatureObject, dataPath + '.scale', index=i)
                         fc.keyframe_points.insert(0.0, 1.0)
                         fc.keyframe_points.insert(float(max_frame), 1.0)
+        # MDX flags bit 0 marks non-looping sequences; repeat only looping clips.
+        if not (int(getattr(sequence, 'flags', 0) or 0) & 1):
+            make_action_cyclic(action)
 
 
 CAMERA_SENSOR_WIDTH_DEFAULT = 36.0
@@ -1729,122 +1517,38 @@ def create_lights(model, armatureObject, bone_names, frameTime):
 
 
 def create_object_actions(model, bpyObjects, frameTime, armatureObject=None):
-    geosetAnimations = model.geoset_animations
-    sequences = model.sequences
-    dataPathColor = 'color'
-    arm_name = armatureObject.name if armatureObject else ""
-
-    for geosetAnimation in geosetAnimations:
-        geosetId = geosetAnimation.geoset_id
-        if geosetId >= len(bpyObjects):
+    """Geoset tint/alpha use the same interval and global sampling as bones."""
+    arm_name = armatureObject.name if armatureObject else ''
+    for animation in model.geoset_animations:
+        index = animation.geoset_id
+        if index is None or not 0 <= index < len(bpyObjects):
             continue
-        obj = bpyObjects[geosetId]
-        init_col = getattr(geosetAnimation, 'color', (1.0, 1.0, 1.0))
-        init_alpha = getattr(geosetAnimation, 'alpha', 1.0)
-        if geosetAnimation.animation_alpha and geosetAnimation.animation_alpha.tracks_count == 1 and geosetAnimation.animation_alpha.times[0] == 0:
-            init_alpha = float(geosetAnimation.animation_alpha.values[0])
-
-        act_name = '#UNANIMATED' + ' ' + obj.name
-        old_act = bpy.data.actions.get(act_name)
-        if old_act and old_act.users == 0:
-            try:
-                bpy.data.actions.remove(old_act)
-            except Exception:
-                pass
-
-        action = bpy.data.actions.new(name=act_name)
-        action.use_fake_user = True
-        action['wc3_armature_name'] = arm_name
-        action['wc3_object_name'] = obj.name
-        action['wc3_sequence_name'] = '#UNANIMATED'
-        colorR = create_fcurve(action, obj, dataPathColor, index=0)
-        colorG = create_fcurve(action, obj, dataPathColor, index=1)
-        colorB = create_fcurve(action, obj, dataPathColor, index=2)
-        colorA = create_fcurve(action, obj, dataPathColor, index=3)
-        colorR.keyframe_points.insert(0.0, init_col[0])
-        colorG.keyframe_points.insert(0.0, init_col[1])
-        colorB.keyframe_points.insert(0.0, init_col[2])
-        colorA.keyframe_points.insert(0.0, init_alpha)
-
-    for sequence in sequences:
-        intervalStart = sequence.interval_start
-        intervalEnd = sequence.interval_end
-        for geosetAnimation in geosetAnimations:
-            geosetId = geosetAnimation.geoset_id
-            if geosetId >= len(bpyObjects):
-                continue
-            obj = bpyObjects[geosetId]
-            init_col = getattr(geosetAnimation, 'color', (1.0, 1.0, 1.0))
-            init_alpha = getattr(geosetAnimation, 'alpha', 1.0)
-            if geosetAnimation.animation_alpha and geosetAnimation.animation_alpha.tracks_count == 1 and geosetAnimation.animation_alpha.times[0] == 0:
-                init_alpha = float(geosetAnimation.animation_alpha.values[0])
-            colorAnim = geosetAnimation.animation_color
-            alphaAnim = geosetAnimation.animation_alpha
-
-            act_name = sequence.name + ' ' + obj.name
-            old_act = bpy.data.actions.get(act_name)
-            if old_act and old_act.users == 0:
-                try:
-                    bpy.data.actions.remove(old_act)
-                except Exception:
-                    pass
-
-            action = bpy.data.actions.new(name=act_name)
-            action.use_fake_user = True
-            action['wc3_armature_name'] = arm_name
-            action['wc3_object_name'] = obj.name
-            action['wc3_sequence_name'] = sequence.name
-            colorR = None
-            colorG = None
-            colorB = None
-            colorA = None
-            interpolationType = constants.INTERPOLATION_TYPE_NAMES[colorAnim.interpolation_type]
-            for index in range(colorAnim.tracks_count):
-                time = colorAnim.times[index]
-                color = colorAnim.values[index]
-                if intervalStart <= time and time <= intervalEnd or time == 0:
-                    if not colorR:
-                        colorR = create_fcurve(action, obj, dataPathColor, index=0)
-                    if not colorG:
-                        colorG = create_fcurve(action, obj, dataPathColor, index=1)
-                    if not colorB:
-                        colorB = create_fcurve(action, obj, dataPathColor, index=2)
-                    if time == 0:
-                        realTime = 0.0
-                    else:
-                        realTime = round((time - intervalStart) / frameTime, 0)
-                    colorRKeyframe = colorR.keyframe_points.insert(realTime, color[0])
-                    colorGKeyframe = colorG.keyframe_points.insert(realTime, color[1])
-                    colorBKeyframe = colorB.keyframe_points.insert(realTime, color[2])
-                    colorRKeyframe.interpolation = interpolationType
-                    colorGKeyframe.interpolation = interpolationType
-                    colorBKeyframe.interpolation = interpolationType
-            if not colorR:
-                colorR = create_fcurve(action, obj, dataPathColor, index=0)
-                colorR.keyframe_points.insert(0.0, init_col[0])
-            if not colorG:
-                colorG = create_fcurve(action, obj, dataPathColor, index=1)
-                colorG.keyframe_points.insert(0.0, init_col[1])
-            if not colorB:
-                colorB = create_fcurve(action, obj, dataPathColor, index=2)
-                colorB.keyframe_points.insert(0.0, init_col[2])
-
-            interpolationType = constants.INTERPOLATION_TYPE_NAMES[alphaAnim.interpolation_type]
-            for index in range(alphaAnim.tracks_count):
-                time = alphaAnim.times[index]
-                alpha = alphaAnim.values[index]
-                if intervalStart <= time and time <= intervalEnd or time == 0:
-                    if not colorA:
-                        colorA = create_fcurve(action, obj, dataPathColor, index=3)
-                    if time == 0:
-                        realTime = 0.0
-                    else:
-                        realTime = round((time - intervalStart) / frameTime, 0)
-                    colorAKeyframe = colorA.keyframe_points.insert(realTime, alpha)
-                    colorAKeyframe.interpolation = interpolationType
-            if not colorA:
-                colorA = create_fcurve(action, obj, dataPathColor, index=3)
-                colorA.keyframe_points.insert(0.0, init_alpha)
+        obj = bpyObjects[index]
+        defaults = tuple(animation.color) + (float(animation.alpha),)
+        for sequence in [None] + list(model.sequences):
+            name = sequence.name if sequence else '#UNANIMATED'
+            action = _new_tagged_action(name + ' ' + obj.name, name, arm_name, obj.name)
+            for track, axes in ((animation.animation_color, (0, 1, 2)),
+                                (animation.animation_alpha, (3,))):
+                if sequence:
+                    keys = list(_iter_track_keyframes(track, sequence.interval_start,
+                        sequence.interval_end, frameTime, model.global_sequences))
+                else:
+                    keys = []
+                for component, axis in enumerate(axes):
+                    curve = create_fcurve(action, obj, 'color', index=axis)
+                    for frame, value in keys:
+                        number = value if axis == 3 else value[component]
+                        key = curve.keyframe_points.insert(float(frame), float(number))
+                        key.interpolation = 'CONSTANT' if not track.interpolation_type else 'LINEAR'
+                    if not keys:
+                        curve.keyframe_points.insert(0., defaults[axis])
+                    if sequence:
+                        end = (sequence.interval_end-sequence.interval_start)/frameTime
+                        for frame in (0., end):
+                            curve.keyframe_points.insert(frame, curve.evaluate(frame))
+                        if not (int(sequence.flags or 0) & 1):
+                            curve.modifiers.new('CYCLES')
 
 
 def load_warcraft_3_model(model, importProperties):
@@ -1864,12 +1568,12 @@ def load_warcraft_3_model(model, importProperties):
         bpyImages = getattr(model, 'bpy_images', [])
         create_particle_emitter_systems(model, armatureObject, bone_names, bpyImages, g_scale)
 
-    WC3_EMITTERS_CACHE[armatureObject.name] = getattr(model, 'particle_emitters_2', [])
+    WC3_EMITTERS_CACHE[armatureObject.name] = model
     armatureObject['wc3_global_scale'] = g_scale
 
     bpyMaterials = getattr(model, 'bpy_materials', [])
     animate_texture_animations(model, bpyMaterials, importProperties.frame_time)
-    animate_material_layers(model, bpyMaterials, importProperties.frame_time)
+    animate_material_layers(model, bpyMaterials, importProperties.frame_time, armatureObject)
 
     if hasattr(importProperties, 'global_scale'):
         s = importProperties.global_scale
@@ -1894,22 +1598,19 @@ def load_warcraft_3_model(model, importProperties):
     target_action = None
     target_seq_name = None
     target_idx = 0
-    if model.sequences:
-        for idx, seq in enumerate(model.sequences):
-            if seq.name and seq.name != '#UNANIMATED':
-                act = bpy.data.actions.get(seq.name)
-                if not act:
-                    for a in bpy.data.actions:
-                        if a.get('wc3_armature_name') == armatureObject.name and a.get('wc3_sequence_name') == seq.name:
-                            act = a
-                            break
-                if act:
-                    target_action = act
-                    target_seq_name = seq.name
-                    target_idx = idx + 1
-                    break
-    if not target_action:
-        target_action = bpy.data.actions.get('#UNANIMATED')
+    # Use the exact action recorded for this armature, not a global name.
+    # This also keeps duplicate source sequence names in their original order.
+    sequences = armatureObject.data.warcraft_3.sequencesList
+    for idx, item in enumerate(sequences):
+        if item.name and item.name != '#UNANIMATED':
+            act = bpy.data.actions.get(item.action_name)
+            if act and act.get('wc3_armature_name') == armatureObject.name:
+                target_action = act
+                target_seq_name = item.name
+                target_idx = idx
+                break
+    if not target_action and sequences:
+        target_action = bpy.data.actions.get(sequences[0].action_name)
         target_seq_name = '#UNANIMATED'
         target_idx = 0
 
@@ -1937,4 +1638,8 @@ def load_warcraft_3_model(model, importProperties):
 
     bpy.context.view_layer.objects.active = armatureObject
     armatureObject.select_set(True)
+    from . import particles
+    bpy.context.view_layer.update()
+    particles.reset_scene(bpy.context.scene)
+    particles.update_scene(bpy.context.scene)
     return armatureObject

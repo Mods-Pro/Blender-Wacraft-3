@@ -12,7 +12,7 @@ BlenderMDX is a high-performance Blender addon (**Blender 4.2 - 5.2 LTS**) to im
   - `parser.py`: Binary MDX chunk deserializer (`GEOS`, `BONE`, `HELP`, `ATCH`, `EVTS`, `CLID`, `PRE2`, `RIBB`, `TXAN`, `GLBS`, `CAMS`, `LITE`).
   - `mdl.py`: Text `.mdl` parser producing the same `WarCraft3Model` as `parser.py`; `parser.load_mdx()` picks the format from the file header.
   - `binary.py`: Low-level binary stream reader (`Reader`) used by both parsers.
-  - `blp.py`: Pure-Python `.blp` image decoder supporting both JPEG and DXT1/DXT3/DXT5 compression formats.
+  - `blp.py`: `.blp` image decoder supporting JPEG and DXT1/DXT3/DXT5 compression, using the existing Pillow dependency (optional NumPy acceleration).
   - `importer.py`: Scene generation (mesh geometry, split normals, materials, bone hierarchy, actions, particles, cameras, lights).
   - `operators.py`: UI operators (`bpy.types.Operator`), the single `.glb` exporter plus the `postprocess_wc3_glb()` glTF JSON-chunk fixer, sequence playback, and display fixes.
   - `ui.py`: 3D Viewport sidebar panel (`VIEW_3D` -> `UI` -> **WarCraft 3** tab).
@@ -36,11 +36,14 @@ Run registration and unregistration cleanly in Blender 5.2 headless mode:
 "D:/Program Files/Blender Foundation/Blender 5.2/blender.exe" --background --python-expr "import sys; sys.path.insert(0, '.'); import io_scene_warcraft_3; io_scene_warcraft_3.register(); io_scene_warcraft_3.unregister()"
 ```
 
-### 3. Build Release Addon ZIP
-Package the addon into `io_scene_warcraft_3.zip` excluding `__pycache__`:
+### 3. Regression Suite and Release Build
+Run repository-root regressions in isolated Blender processes and package only addon source/manifest/license:
 ```bash
-python -c "import zipfile, os; z=zipfile.ZipFile('io_scene_warcraft_3.zip','w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f), os.path.relpath(os.path.join(r,f),'.')) for r,_,fs in os.walk('io_scene_warcraft_3') if '__pycache__' not in r for f in fs]; z.close()"
+python tools/run_tests.py --blender "/path/to/blender" --suite synthetic
+python tools/run_tests.py --blender "/path/to/blender" --suite full --work-dir "/path/to/Work" --resource-dir "/path/to/resources" --require-fixtures
+python tools/build_release.py
 ```
+Output: `dist/io_scene_warcraft_3.zip`, `dist/SHA256SUMS`, `dist/build-manifest.json`. Missing private fixtures are SKIP, not PASS, unless `--require-fixtures` makes them failures. The addon ZIP must include the two runtime modules `particles.py` and `color_preview.py` and exclude generated caches/evidence/credentials.
 
 ---
 
@@ -74,9 +77,9 @@ Whenever modifying or bumping the version, **always update both files synchronou
 
 ### 4. Geometry & Normal Robustness
 - In Blender 5.x, custom split normals must guard against zero-length vectors and invalid loops to prevent native engine crashes.
-- Support both MDX version 800 (classic) and 1000 (Reforged). Safely ignore unsupported Reforged chunks (`CORN`, `BORN`, `FAFX`). Reforged-only *fields* (256-byte MODL name, `MTLS` shader name, layer emissive/fresnel) are still not read — classic field offsets are assumed after `VERS`.
+- Support MDX versions 800 (classic), 900 and 1000 (version-gated Reforged layouts). Shader/emissive/fresnel and geoset LOD fields are parsed; TANG/SKIN blocks and unsupported chunks (`CORN`, `BORN`, `FAFX`) are skipped. Full HD skinning/shaders are not implemented. MODL remains 80-byte name + 260-byte animation filename in tested layouts.
 - Text `.mdl` files are imported by `mdl.py`, which must keep producing the *same* `WarCraft3Model` as `parser.py` (no format-specific branches in `importer.py`). Colors: `.mdl` literals are BGR, `.mdx` `GEOA` static color is RGB and only the `KGAC` track is BGR.
 
 ### 5. Dependency & Environment Constraints
-- The Blender addon must strictly use Python standard library and Blender APIs (`bpy`, `bmesh`, `mathutils`, `bpy_extras`). **Do not add third-party pip dependencies** to `io_scene_warcraft_3/`.
+- The addon uses the Python standard library and Blender APIs (`bpy`, `bmesh`, `mathutils`, `bpy_extras`), plus its existing **Pillow** image-decoding dependency and optional NumPy acceleration. **Do not add new third-party pip dependencies or automatic dependency installers** to `io_scene_warcraft_3/`.
 - Adhere to the `ponytail` standard: choose the minimal complete solution, reuse existing helpers, and mark intentional shortcuts with `shortcut:`.

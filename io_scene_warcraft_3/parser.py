@@ -69,7 +69,7 @@ def parse_track_float(r):
     return track
 
 
-def parse_layers(data):
+def parse_layers(data, version=800):
     r = binary.Reader(data)
     chunkId = r.getid(constants.CHUNK_LAYER)
     layersCount = r.getf('<I')[0]
@@ -84,6 +84,18 @@ def parse_layers(data):
         layer.texture_animation_id = textureAnimationId if textureAnimationId != 0xffffffff else None
         layer.coord_id = r.getf('<I')[0]
         layer.alpha = r.getf('<f')[0]
+        if version >= 900:
+            layer.emissive_gain = r.getf('<f')[0]
+        # v900 exists in historical emissive-only and modern full-field forms.
+        # A recognized animation tag follows the short form; modern writers
+        # (including mdx-m3-viewer) append the same 20 bytes as v1000.
+        animation_tags = (b'KMTA', b'KMTF', b'KMTE', b'KFC3', b'KFCA', b'KFTC')
+        full_v900 = (version == 900 and inclusiveSize-r.offset >= 20
+                     and data[r.offset:r.offset+4] not in animation_tags)
+        if version >= 1000 or full_v900:
+            layer.fresnel_color = r.getf('<3f')
+            layer.fresnel_opacity = r.getf('<f')[0]
+            layer.fresnel_team_color = r.getf('<f')[0]
         while r.offset < inclusiveSize:
             chunkId = r.getid()
             if chunkId == constants.CHUNK_MATERIAL_ALPHA:
@@ -109,11 +121,14 @@ def parse_materials(data, model):
         flags = r.getf('<I')[0]
         material.priority_plane = priorityPlane
         material.flags = flags
-        layerChunkDataSize = inclusiveSize - 12
+        shader_size = 80 if (model.version or 800) >= 900 else 0
+        if shader_size:
+            material.shader = r.gets(shader_size)
+        layerChunkDataSize = inclusiveSize - 12 - shader_size
         if layerChunkDataSize > 0:
             layerChunkData = data[r.offset : r.offset + layerChunkDataSize]
             r.skip(layerChunkDataSize)
-            material.layers = parse_layers(layerChunkData)
+            material.layers = parse_layers(layerChunkData, model.version or 800)
         model.materials.append(material)
 
 
@@ -242,7 +257,7 @@ def get_vertex_groups(matrixGroups, matrixGroupsSizes, matrixIndices):
     return vertexGroups, vertexGroupsIds
 
 
-def parse_geometry(data):
+def parse_geometry(data, version=800):
     """GEOS record: tagged sub-chunks of 'tag + count + data', no size field and no fixed order."""
     r = binary.Reader(data)
     dataSize = len(data)
@@ -285,9 +300,18 @@ def parse_geometry(data):
             mesh.material_id = r.getf('<i')[0]
             mesh.selection_group = r.getf('<I')[0]
             mesh.selection_flags = r.getf('<I')[0]
+            if version >= 900:
+                mesh.lod = r.getf('<i')[0]
+                mesh.lod_name = r.gets(80)
             r.skip(28)    # default bounds
             extentsCount = r.getf('<I')[0]
             r.skip(min(28 * extentsCount, dataSize - r.offset))
+        elif chunkId in ('TANG', 'SKIN'):
+            # TANG counts float4 elements; SKIN counts uint8 bone/weight bytes.
+            byte_count = count * (16 if chunkId == 'TANG' else 1)
+            if byte_count > dataSize - r.offset:
+                raise ValueError('Truncated Reforged ' + chunkId + ' data')
+            r.skip(byte_count)
         elif chunkId == constants.CHUNK_TEXTURE_VERTEX_GROUP:
             pass    # number of uv sets; the sets themselves follow as UVBS
         elif chunkId == constants.CHUNK_VERTEX_TEXTURE_POSITION:
@@ -320,7 +344,7 @@ def parse_geosets(data, model):
         geoDataSize = inclusiveSize - 4
         geoData = data[r.offset : r.offset + geoDataSize]
         r.skip(geoDataSize)
-        mesh = parse_geometry(geoData)
+        mesh = parse_geometry(geoData, model.version or 800)
         model.meshes.append(mesh)
 
 
@@ -410,18 +434,14 @@ def parse_collision_shapes(data, model):
     while r.offset < dataSize:
         collisionShape = classes.WarCraft3CollisionShape()
         collisionShape.node = parse_node(r)
-        type = r.getf('<I')[0]
-        if type == 0:
-            verticesCount = 2
-        elif type == 2:
-            verticesCount = 1
-        else:
-            verticesCount = 2
-        for _ in range(verticesCount):
-            position = r.getf('<3f')
-        if type in (2, 3):
-            boundsRadius = r.getf('<f')[0]
+        kind = r.getf('<I')[0]
+        collisionShape.shape_type = kind
+        vertices_count = 1 if kind == 2 else 2
+        collisionShape.vertices = [r.getf('<3f') for _ in range(vertices_count)]
+        if kind in (2, 3):
+            collisionShape.bounds_radius = r.getf('<f')[0]
         model.nodes.append(collisionShape)
+        model.collision_shapes.append(collisionShape)
 
 
 def parse_sequences(data, model):
@@ -676,7 +696,10 @@ def parse_particle_emitters_2(data, model):
         emitter.segment_colors = [r.getf('<3f'), r.getf('<3f'), r.getf('<3f')]
         emitter.segment_alphas = r.getf('<3B')
         emitter.segment_scaling = r.getf('<3f')
-        r.skip(48)  # Head & Tail UV intervals
+        emitter.head_life_uv = r.getf('<3I')
+        emitter.head_decay_uv = r.getf('<3I')
+        emitter.tail_life_uv = r.getf('<3I')
+        emitter.tail_decay_uv = r.getf('<3I')
         emitter.texture_id = r.getf('<i')[0]
         emitter.squirt = r.getf('<I')[0]
         emitter.priority_plane = r.getf('<i')[0]
@@ -688,7 +711,9 @@ def parse_particle_emitters_2(data, model):
             elif chunkId == 'KP2E':
                 emitter.emission_rate_track = parse_track_float(r)
             elif chunkId in ('KP2S', 'KP2R', 'KP2L', 'KP2G', 'KP2W', 'KP2N'):
-                _ = parse_track_float(r)
+                attr = {'KP2S':'speed', 'KP2R':'variation', 'KP2L':'latitude',
+                        'KP2G':'gravity', 'KP2W':'width', 'KP2N':'length'}[chunkId]
+                setattr(emitter, attr + '_track', parse_track_float(r))
             else:
                 r.offset -= 4
                 break

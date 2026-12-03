@@ -1,5 +1,5 @@
-# Version 800 = classic TFT, 1000 = Reforged (backward compatible layout).
-MDX_SUPPORTED_VERSIONS = (800, 1000)
+# Versions 800 (classic), 900 and 1000 (version-gated Reforged layouts).
+MDX_SUPPORTED_VERSIONS = (800, 900, 1000)
 # Kept for backwards compatibility; new code should use MDX_SUPPORTED_VERSIONS.
 MDX_CURRENT_VERSION = 800
 # MDX FILE CHUNKS

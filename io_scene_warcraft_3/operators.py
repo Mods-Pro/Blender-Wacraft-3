@@ -468,7 +468,9 @@ def _flatten_wc3_material(src, obj_color=(1.0, 1.0, 1.0, 1.0)):
     unshaded = bool(src.get('wc3_unshaded', False))
     two_sided = bool(src.get('wc3_two_sided', not src.use_backface_culling))
     is_additive = (filter_mode in (3, 4))
-    if not is_additive:
+    # Explicit source metadata is authoritative. An unshaded opaque base plus
+    # an additive overlay also has ADD_SHADER and no Principled preview node.
+    if not is_additive and 'wc3_filter_mode' not in src:
         has_add = any(n.type == 'ADD_SHADER' for n in nodes)
         has_bsdf = any(n.type == 'BSDF_PRINCIPLED' for n in nodes)
         if has_add and not has_bsdf:
@@ -769,6 +771,13 @@ def _prepare_export_meshes(context, arm, export_set):
 
             obj.data = copy_mesh
             temp_meshes.append((obj, orig_mesh, copy_mesh))
+            # Legacy migration can preserve an OBJECT override when its shared
+            # DATA slot no longer contains the authoritative source. That
+            # override would mask the flattened base material on this mesh copy.
+            base_slot = obj.material_slots[0] if obj.material_slots else None
+            if base_slot and base_slot.link == 'OBJECT' and flat0:
+                swaps.append((obj, 0, base_slot.material))
+                base_slot.material = flat0
             obj['wc3_blend'] = flat0.get('wc3_blend', 'none') if flat0 else 'none'
             obj['wc3_color'] = [float(c) for c in col]
 
@@ -776,6 +785,12 @@ def _prepare_export_meshes(context, arm, export_set):
 
 
 def _export_glb_core(operator, context):
+    from . import particles, color_preview
+    with particles.suspend_updates(), color_preview.suspend_for_export(context.scene):
+        return _export_glb_core_impl(operator, context)
+
+
+def _export_glb_core_impl(operator, context):
     print(f"[_export_glb_core] filepath='{operator.filepath}'")
     arm = find_scene_armature(context)
     if not arm:
@@ -1006,30 +1021,21 @@ class WarCraft3OperatorConvertParticles(bpy.types.Operator):
             self.report({'WARNING'}, "No WarCraft 3 armature found")
             return {'CANCELLED'}
 
-        emitters = importer.WC3_EMITTERS_CACHE.get(arm.name, None)
+        model = importer.WC3_EMITTERS_CACHE.get(arm.name)
+        if not model or not hasattr(model, 'nodes'):
+            self.report({'WARNING'}, 'Re-import the MDX/MDL to rebuild its particle preview')
+            return {'CANCELLED'}
         bone_names = [b.name for b in arm.data.bones]
         g_scale = arm.get('wc3_global_scale', 0.03)
-
-        col = bpy.data.collections.get("WarCraft 3 Particles")
+        col = bpy.data.collections.get(arm.get('wc3_particle_collection', ''))
         if col:
             for obj in list(col.objects):
                 bpy.data.objects.remove(obj, do_unlink=True)
-            for child_col in list(col.children):
-                for obj in list(child_col.objects):
-                    bpy.data.objects.remove(obj, do_unlink=True)
-                bpy.data.collections.remove(child_col)
             bpy.data.collections.remove(col)
-
-        if not emitters:
-            self.report({'WARNING'}, "No ParticleEmitter2 data found on armature")
-            return {'CANCELLED'}
-
-        class DummyModel:
-            pass
-        dm = DummyModel()
-        dm.particle_emitters_2 = emitters
-        bpyImages = [img for img in bpy.data.images if not img.name.startswith('Render')]
-        created = importer.create_particle_emitter_systems(dm, arm, bone_names, bpyImages, g_scale)
+        created = importer.create_particle_emitter_systems(
+            model, arm, bone_names, model.bpy_images, g_scale)
+        from . import particles
+        particles.update_scene(context.scene)
         self.report({'INFO'}, f"Converted {len(created)} particle emitter systems in 'WarCraft 3 Particles' collection")
         return {'FINISHED'}
 
@@ -1041,7 +1047,8 @@ class WarCraft3OperatorToggleParticles(bpy.types.Operator):
     bl_options = {'UNDO'}
 
     def execute(self, context):
-        col = bpy.data.collections.get("WarCraft 3 Particles")
+        arm = find_scene_armature(context)
+        col = bpy.data.collections.get(arm.get('wc3_particle_collection', 'WarCraft 3 Particles')) if arm else None
         if not col:
             self.report({'WARNING'}, "No 'WarCraft 3 Particles' collection found")
             return {'CANCELLED'}

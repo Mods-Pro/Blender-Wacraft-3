@@ -3,6 +3,8 @@ from . import operators
 from . import preferences
 from . import types
 from . import ui
+from . import particles
+from . import color_preview
 
 
 def menu_import_mdx(self, context):
@@ -22,6 +24,8 @@ def register_class_safe(cls):
 
 
 def register():
+    particles.register()
+    register_class_safe(color_preview.WARCRAFT_3_OT_color_preview)
     register_class_safe(preferences.WarCraft3Preferences)
     register_class_safe(operators.WarCraft3OperatorImportMDX)
     bpy.types.TOPBAR_MT_file_import.append(menu_import_mdx)
@@ -49,6 +53,7 @@ def register():
 
 
 def unregister():
+    particles.unregister()
     try:
         bpy.types.TOPBAR_MT_file_import.remove(menu_import_mdx)
     except Exception:
@@ -87,6 +92,7 @@ def unregister():
         operators.WarCraft3OperatorAddSequenceToArmature,
         operators.WarCraft3OperatorImportMDX,
         preferences.WarCraft3Preferences,
+        color_preview.WARCRAFT_3_OT_color_preview,
     ):
         try:
             bpy.utils.unregister_class(cls)

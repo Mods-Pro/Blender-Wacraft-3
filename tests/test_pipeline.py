@@ -1,7 +1,7 @@
 """
 Automated Regression Test Suite for Warcraft III MDX -> Blender -> GLB Export Pipeline
-Tests both Lossless and Compatible GLB export modes, glTF chunk validation,
-sidecar .wc3.json metadata schemas, roundtrip re-import, and Godot 4 post-import semantics.
+Tests the single engine-ready GLB exporter, glTF chunk validation and roundtrip
+re-import. It does not run Godot or assert WC3 renderer parity.
 """
 
 import sys
@@ -21,10 +21,12 @@ sys.path = [REPO_DIR] + [p for p in sys.path if 'addons' not in p.lower() and p 
 import bpy
 import io_scene_warcraft_3
 
+WORK_DIR = os.environ.get('WC3_WORK_DIR', os.path.join(os.path.dirname(REPO_DIR), 'Work'))
+
 FIXTURES = [
     {
         'id': 'hero_priestess',
-        'path': 'D:/Program Files/war3edit/Work/2 (95).mdx',
+        'path': os.path.join(WORK_DIR, '2 (95).mdx'),
         'description': 'HeroMoonPriestess: Multi-layer additive materials, particle emitters, cameras, collision shapes, animations',
         'expect_particles': True,
         'expect_multi_layer': True,
@@ -32,7 +34,7 @@ FIXTURES = [
     },
     {
         'id': 'bladestorm_ribbons',
-        'path': 'D:/Program Files/war3edit/Work/83.mdx',
+        'path': os.path.join(WORK_DIR, '83.mdx'),
         'description': 'BladeStorm: Ribbon emitters (RIBB chunk), events (EVTS chunk)',
         'expect_ribbons': True,
         'expect_multi_layer': False,
@@ -40,7 +42,7 @@ FIXTURES = [
     },
     {
         'id': 'rifleman_character',
-        'path': 'D:/Program Files/war3edit/Work/rifleman.mdx',
+        'path': os.path.join(WORK_DIR, 'rifleman.mdx'),
         'description': 'Rifleman: Skinned character with multiple combat animation sequences and attachments',
         'expect_particles': False,
         'expect_multi_layer': False,
@@ -48,14 +50,14 @@ FIXTURES = [
     },
     {
         'id': 'texture_anim_wing',
-        'path': 'D:/Program Files/war3edit/Work/chibang1.mdx',
+        'path': os.path.join(WORK_DIR, 'chibang1.mdx'),
         'description': 'Wings with Texture Coordinate Animation (TXAN chunk)',
         'expect_txan': True,
         'expect_particles': False,
     },
     {
         'id': 'split_normals_spire',
-        'path': 'D:/Program Files/war3edit/Work/SalvationSpire.mdx',
+        'path': os.path.join(WORK_DIR, 'SalvationSpire.mdx'),
         'description': 'SalvationSpire: Custom split-normals and building structure',
         'expect_particles': False,
         'expect_multi_layer': False,
@@ -104,8 +106,7 @@ def run_fixture_test(f_info, tmp_dir):
     print(f"========================================================")
 
     if not os.path.exists(f_path):
-        print(f"SKIP: Fixture file not found: {f_path}")
-        return True, "Skipped (file not found)"
+        raise AssertionError(f"Required regression fixture missing: {f_path}")
 
     # Step 1: Clean Blender reset & import
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -162,7 +163,12 @@ def run_fixture_test(f_info, tmp_dir):
 
 
 def main():
-    tmp_dir = tempfile.mkdtemp(prefix='blender_mdx_test_')
+    # Blender initializes tempfile.tempdir before this test and can retain the host's
+    # extended-length path; exporter/image APIs need an ordinary Windows path.
+    test_temp = os.path.join(REPO_DIR, 'tests', 'artifacts', 'pipeline_temp')
+    os.makedirs(test_temp, exist_ok=True)
+    tempfile.tempdir = test_temp
+    tmp_dir = tempfile.mkdtemp(prefix='blender_mdx_test_', dir=test_temp)
     print(f"Starting BlenderMDX Regression Test Suite in {tmp_dir}")
 
     passed = 0
